@@ -1,0 +1,10 @@
+node_modules/
+dist/
+*.tsbuildinfo
+*.db
+*.db-shm
+*.db-wal
+gate-a/repos/
+gate-a/bin/
+gate-a/tmp-*/
+.DS_Store
