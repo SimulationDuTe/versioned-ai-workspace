@@ -1,7 +1,7 @@
 # Gate A — 竞品基线验证与自研/集成决策报告
 
-> 执行日期：2026-11-26  
-> 依据文档：[DESIGN.md](../DESIGN.md)（§1、§14、§15 Gate A、§17）  
+> 执行日期：2026-11-26（2026-11-26 随 `DESIGN.md v0.3` 同步对齐 Library-first 战略）  
+> 依据文档：[DESIGN.md](../DESIGN.md)（v0.3，含 ADR-012）  
 > 验证方法：克隆全部 5 个目标竞品仓库进行**源码级审计**，并在相同基线场景（S1–S6）下对可执行项目（Lethe、MemFork、Bonsai）执行**本地实机端到端测试**。  
 > **证据范围声明**：本报告中的一切行为观察（包括特定场景下的异键合并表现、预算阈值跳过行为、依赖传播行为等）均严格限定于第 2 节所记录的**精确仓库 Commit、测试输入与本地复现脚本前提**，属于已报告、待独立复核的复现结果，不构成对对应开源项目全部版本或全部使用模式的无限定通用缺陷断言。
 
@@ -20,10 +20,10 @@
    - `dsh-session-fork`（TS，MIT）强耦合 50+ 个 `@deepseek-ai/dsh-*` 内部包，无法独立运行，且其路线图明确指出“分支级记忆”尚未实现；适合作为后续的 **宿主协作/适配目标**。
    - `ContextVC`（Rust，Apache-2.0）仅 4 次提交且 2026-07-05 后停更；本质是 `.context/` Markdown 文件 + Git 工作流，其“语义合并”经源码审计仅为 188 行英文正负关键词极性匹配，无会话/上下文编译器。
 
-### 决策建议（进入 Gate B 的两条可选工程路线）
+### 决策建议（已由 DESIGN.md v0.3 / ADR-012 正式冻结为 Library-first 路线）
 
-- **推荐路线 1（单进程 TS 嵌入式 Core + 吸收 Lethe/Bonsai 设计）**：若 VAW 的核心目标是可嵌入 DSH / 本地 Workbench / 浏览器生态且不依赖外部守护进程，则参考 `Bonsai` 的零依赖纯 TS 端口架构 + `Lethe` 的 SQLite Schema（`009–013` 迁移），构建**大幅裁剪版** `@vaw/core`（先聚焦：统一 `WorkCommit`、受控 Slot Key 冲突检测、约束预算保护、`dependsOn` 失效传播、结构化压缩提案），**避免直接复刻 Lethe+Charon 的双服务签名网关复杂度**。
-- **备选路线 2（Lethe 后端 Sidecar + VAW 上层对话与审查 Workbench）**：若可接受本地后台进程架构，可将 `Lethe`（MIT，单文件 Go 二进制）直接作为 Memory Git 存储与冲突/Manifest 引擎，VAW 仅专注构建「对话分支层 + 结构化压缩提案 + `dependsOn` 失效传播 + 低摩擦 Merge Review UI」。
+- **已冻结路线（单进程 TS 可嵌入式基础库：`@vaw/core` + `@vaw/sqlite`）**：借鉴 `Bonsai` 的零依赖纯 TS 端口隔离架构与 `Lethe` 在 SQLite 中沉淀的冲突/Manifest 治理经验，将 VAW 定位为 **Embeddable Versioned AI Context Library**——直接嵌入宿主 AI 应用与 Agent，不依赖独立守护进程、不提供 MCP、不开发独立聊天工作台，专注提供统一 `WorkCommit`、身份/槽位/范围冲突检测、约束预算保护、完整依赖失效传播与结构化公开 API。
+- **已排除备选方案（历史记录）**：原评估中提及的“Lethe 后端 Sidecar + VAW 上层独立 Workbench”方案因引入独立后台进程与自建聊天产品范围膨胀，已由 `ADR-012` 正式排除。
 
 ---
 
@@ -130,24 +130,27 @@
 
 ---
 
-## 6. 差异化验证空间（收紧表述，不宣称原语首创）
+## 6. 差异化验证空间（对齐 Library-first 定位，不宣称原语首创）
 
 经 Gate A 实测与文档复查确认，**Lethe 等项目已公开并实现了大量版本化记忆、独立审核、来源信任、冲突生命周期与上下文 Manifest 原语**，因此 VAW **不以“业界首个实现上述原语”作为立项主张**。
 
-VAW 真正需要通过 Gate B–D 验证的差异化空间在于——**把这些治理原语纳入统一工作状态提交模型与低摩擦人机探索工作流后，是否比孤立拼装各工具更易用、更稳定、更可控**：
+在 **Library-first** 战略下，VAW 真正需要通过 Gate B–D 验证的差异化空间在于——**作为无独立服务依赖、进程内直接嵌入的统一版本化工作上下文基础库，嵌入普通 AI 应用与真实 Agent 后，是否在接入复杂度、上下文一致性、压缩与合并工作流上优于孤立拼装外部服务与纯聊天分支工具**：
 
-1. **一体化 `WorkCommit`（回合检查点 × 知识状态 × 压缩映射原子绑定）**：消除记忆系统与分支对话系统的割裂；
+1. **一体化 `WorkCommit`（回合检查点 × 知识状态 × 压缩映射原子绑定）**：消除独立记忆服务与分支对话管理的割裂；
 2. **固定双亲 `Context Squash Merge` + 并发受保护的 `CompressionProposal`**：在保留完整来源与防重复合并的同时，校验已登记的关键约束与知识状态不被静默丢弃或越权升级；
 3. **身份/槽位/范围/时间分离（`logicalId + slotKey? + scopeKey + validFrom/validUntil`）+ 完整传递依赖失效传播**：兼顾跨分支冲突拦截、多环境共存与长链前提失效正确性；
-4. **低摩擦人机探索与风险分级审查体验**：在 Gate C/D 明确度量审查操作次数与认知成本，检验“严谨治理”能否落地于个人长期研究工作流；
+4. **公开 API 优先（Command / Query / 可选进程内 Event）+ 可替换策略端口**：把模型、工具、Agent Loop、UI 与交互策略交还给宿主开发者，无需部署守护进程或 MCP Server；
 5. **三区前缀编译（正确性优先于缓存命中）与诚实披露 `hostCoverage` 的 `InputReceipt`**。
 
 ---
 
-## 7. Gate B0 / B1 / B2 启动建议（已对齐 DESIGN.md v0.2.1）
+## 7. Gate B0–E 实施衔接（已对齐 DESIGN.md v0.3 / ADR-012）
 
-1. **采用方案 A'（单进程 TS Core + 轻量 Research Workbench），按 B0 → B1 → B2 顺序实施**：
-   - **Gate B0（版本语义与存储基础）**：实现 RFC 8785 JCS 规范化哈希、不可变权威对象、`WorkCommit`（`turn_checkpoint` / `knowledge_integration`）、Event Ledger、Branch Ref、CAS、SQLite 可靠性默认配置（`WAL + synchronous=FULL + BEGIN IMMEDIATE + foreign_keys=ON`）与崩溃恢复（通过 **T01/T04/T05/T10/T17/T22**）；
-   - **Gate B1（知识状态、信任边界与 Context Squash Merge）**：实现三类知识、`KnowledgeIdentity`、双时间可选字段、`sourceTrust / instructionAuthority` 禁越权规则、风险升级审核、双亲 Context Squash Merge 两步检测、完整传递依赖失效与带依据 `re-verify`、压缩并发锚点与状态保真校验（通过 **T03/T06/T13–T15/T18–T20/T23**）；
-   - **Gate B2（最小上下文投影验证）**：实现三区基础 Context Compiler、关键约束防静默丢弃、基于不可变修订 FTS5 的版本绑定检索（`searchAt`）、显式修订即时生效与可复查 `InputReceipt`（通过 **T07/T11/T16/T21**）。
-2. **暂不引入（留待 Gate C/D）**：真实模型 Prompt Cache 厂商调优、复杂压缩算法、多 Agent / 云同步 / 复杂权限、完整 Workbench UI 与外部 DSH 适配。
+1. **严格按 Library-first 路线推进（不开发独立 Workbench、不提供 MCP）**：
+   - **Gate B0（✅ 已完成，Commit `24adbcb`）**：已完成 `@vaw/core`（零运行时依赖）与 `@vaw/sqlite`（`node:sqlite` + `WAL + synchronous=FULL + BEGIN IMMEDIATE + foreign_keys=ON` + 数据库级不可变触发器）、RFC 8785 JCS 规范化哈希、WorkCommit DAG、Turn Checkpoint、CAS 与崩溃恢复（21/21 实测通过，含 **T01/T04/T05/T10/T17/T22**）；
+   - **Gate B1（下一步）**：实现三类知识、`KnowledgeIdentity`、双时间可选字段、`sourceTrust / instructionAuthority` 禁越权规则、风险升级审核、双亲 Context Squash Merge 两步检测、完整传递依赖失效与带依据 `re-verify`、压缩并发锚点与状态保真校验（通过 **T03/T06/T13–T15/T18–T20/T23**）；
+   - **Gate B2**：实现三区基础 Context Compiler、关键约束防静默丢弃、基于不可变修订 FTS5 的版本绑定检索（`searchAt`）、显式修订即时生效与可复查 `InputReceipt`（通过 **T07/T11/T16/T21**）；
+   - **Gate C**：完善 Command / Query / 可选进程内 Event 公开 API 与可替换策略端口，提供最小可运行嵌入示例（`examples/minimal-agent/`）；
+   - **Gate D**：在至少一个真实 Agent 中验证直接嵌入能力与对照指标；
+   - **Gate E**：稳定 Library API、文档、测试与 npm 发布；特定宿主插件（如 `adapters/dsh/`）与 `tools/inspector/` 作为可选生态按需推进，不阻塞首个稳定版发布。
+2. **明确排除**：独立聊天应用 / 重型 Research Workbench、MCP Server 与 MCP 接口、强制后台守护进程、多 Agent 调度与云同步。
