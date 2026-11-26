@@ -1,0 +1,197 @@
+export const GATE_B0_SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS workspaces (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS objects (
+  hash TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  schema_version INTEGER NOT NULL,
+  payload_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS work_commits (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+  kind TEXT NOT NULL CHECK (kind IN ('turn_checkpoint', 'knowledge_integration')),
+  body_hash TEXT NOT NULL REFERENCES objects(hash),
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_work_commits_ws ON work_commits(workspace_id, created_at);
+
+CREATE TABLE IF NOT EXISTS commit_parents (
+  commit_id TEXT NOT NULL REFERENCES work_commits(id),
+  parent_id TEXT NOT NULL REFERENCES work_commits(id),
+  ordinal INTEGER NOT NULL,
+  PRIMARY KEY (commit_id, ordinal)
+);
+CREATE INDEX IF NOT EXISTS idx_commit_parents_parent ON commit_parents(parent_id);
+
+CREATE TABLE IF NOT EXISTS refs (
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+  name TEXT NOT NULL,
+  head_commit_id TEXT NOT NULL REFERENCES work_commits(id),
+  protected INTEGER NOT NULL DEFAULT 0 CHECK (protected IN (0, 1)),
+  version INTEGER NOT NULL DEFAULT 1,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (workspace_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS message_events (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+  session_id TEXT NOT NULL,
+  parent_message_id TEXT REFERENCES message_events(id),
+  role TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'system', 'tool')),
+  content_hash TEXT NOT NULL REFERENCES objects(hash),
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_messages_session ON message_events(workspace_id, session_id, created_at);
+
+CREATE TABLE IF NOT EXISTS executions (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+  branch_name TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  start_commit_id TEXT NOT NULL REFERENCES work_commits(id),
+  end_commit_id TEXT REFERENCES work_commits(id),
+  status TEXT NOT NULL CHECK (status IN ('running', 'completed', 'interrupted', 'orphaned')),
+  orphaned_artifact_hash TEXT REFERENCES objects(hash),
+  failure_reason TEXT,
+  started_at TEXT NOT NULL,
+  finished_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_executions_ws_status ON executions(workspace_id, status);
+
+CREATE TABLE IF NOT EXISTS execution_chunks (
+  execution_id TEXT NOT NULL REFERENCES executions(id),
+  seq INTEGER NOT NULL,
+  delta TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (execution_id, seq)
+);
+
+CREATE TABLE IF NOT EXISTS audit_events (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+  branch_name TEXT,
+  commit_id TEXT REFERENCES work_commits(id),
+  execution_id TEXT REFERENCES executions(id),
+  type TEXT NOT NULL,
+  event_hash TEXT NOT NULL REFERENCES objects(hash),
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_ws ON audit_events(workspace_id, created_at);
+
+CREATE TABLE IF NOT EXISTS idempotency (
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+  key TEXT NOT NULL,
+  request_digest TEXT NOT NULL,
+  result_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (workspace_id, key)
+);
+
+-- ============================================================================
+-- Database-level immutability enforcement triggers (ADR-001 / Gate B0)
+-- ============================================================================
+
+CREATE TRIGGER IF NOT EXISTS trg_objects_no_update
+BEFORE UPDATE ON objects
+BEGIN
+  SELECT RAISE(ABORT, 'IMMUTABLE: objects cannot be updated');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_objects_no_delete
+BEFORE DELETE ON objects
+BEGIN
+  SELECT RAISE(ABORT, 'IMMUTABLE: objects cannot be deleted');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_work_commits_no_update
+BEFORE UPDATE ON work_commits
+BEGIN
+  SELECT RAISE(ABORT, 'IMMUTABLE: work_commits cannot be updated');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_work_commits_no_delete
+BEFORE DELETE ON work_commits
+BEGIN
+  SELECT RAISE(ABORT, 'IMMUTABLE: work_commits cannot be deleted');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_commit_parents_no_update
+BEFORE UPDATE ON commit_parents
+BEGIN
+  SELECT RAISE(ABORT, 'IMMUTABLE: commit_parents cannot be updated');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_commit_parents_no_delete
+BEFORE DELETE ON commit_parents
+BEGIN
+  SELECT RAISE(ABORT, 'IMMUTABLE: commit_parents cannot be deleted');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_message_events_no_update
+BEFORE UPDATE ON message_events
+BEGIN
+  SELECT RAISE(ABORT, 'IMMUTABLE: message_events cannot be updated');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_message_events_no_delete
+BEFORE DELETE ON message_events
+BEGIN
+  SELECT RAISE(ABORT, 'IMMUTABLE: message_events cannot be deleted');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_audit_events_no_update
+BEFORE UPDATE ON audit_events
+BEGIN
+  SELECT RAISE(ABORT, 'IMMUTABLE: audit_events cannot be updated');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_audit_events_no_delete
+BEFORE DELETE ON audit_events
+BEGIN
+  SELECT RAISE(ABORT, 'IMMUTABLE: audit_events cannot be deleted');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_execution_chunks_no_update
+BEFORE UPDATE ON execution_chunks
+BEGIN
+  SELECT RAISE(ABORT, 'IMMUTABLE: execution_chunks cannot be updated');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_execution_chunks_no_delete
+BEFORE DELETE ON execution_chunks
+BEGIN
+  SELECT RAISE(ABORT, 'IMMUTABLE: execution_chunks cannot be deleted');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_idempotency_no_update
+BEFORE UPDATE ON idempotency
+BEGIN
+  SELECT RAISE(ABORT, 'IMMUTABLE: idempotency records cannot be updated');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_idempotency_no_delete
+BEFORE DELETE ON idempotency
+BEGIN
+  SELECT RAISE(ABORT, 'IMMUTABLE: idempotency records cannot be deleted');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_executions_terminal_immutable
+BEFORE UPDATE ON executions
+WHEN OLD.status != 'running'
+BEGIN
+  SELECT RAISE(ABORT, 'IMMUTABLE: terminal execution state cannot be mutated');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_executions_no_delete
+BEFORE DELETE ON executions
+BEGIN
+  SELECT RAISE(ABORT, 'IMMUTABLE: executions cannot be deleted');
+END;
+`;

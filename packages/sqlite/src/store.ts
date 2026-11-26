@@ -1,0 +1,645 @@
+import { DatabaseSync } from 'node:sqlite';
+import {
+  CURRENT_SCHEMA_VERSION,
+  InvariantViolationError,
+  type AuditEvent,
+  type BranchRef,
+  type Execution,
+  type ExecutionChunk,
+  type IdempotencyRecord,
+  type MessageEvent,
+  type StorageIntegrityReport,
+  type StorageTx,
+  type StoredObject,
+  type WorkCommit,
+  type WorkspaceRef,
+  type WorkspaceStore,
+} from '@vaw/core';
+import { GATE_B0_SCHEMA_SQL } from './schema.js';
+
+export type FaultPoint =
+  | 'after_put_object'
+  | 'after_insert_message'
+  | 'after_insert_commit'
+  | 'before_cas_ref'
+  | 'after_cas_ref'
+  | 'after_update_execution'
+  | 'before_commit';
+
+export interface SqliteStoreOptions {
+  /** File path or ':memory:' */
+  dbPath: string;
+  /** Busy timeout in ms (default 5000). */
+  busyTimeoutMs?: number;
+  /** Max retries when SQLITE_BUSY / SQLITE_BUSY_SNAPSHOT occurs (default 5). */
+  maxBusyRetries?: number;
+  /** Optional test-only fault injection hook. Never set in production. */
+  onFaultPoint?: (point: FaultPoint, txLabel?: string) => void;
+}
+
+export interface SqlitePragmaSnapshot {
+  readonly foreignKeys: number;
+  readonly journalMode: string;
+  readonly synchronous: number;
+  readonly busyTimeout: number;
+}
+
+function isBusySqliteError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const msg = err.message.toUpperCase();
+  const code = (err as { errcode?: number; code?: string }).code?.toUpperCase() ?? '';
+  return (
+    msg.includes('SQLITE_BUSY') ||
+    msg.includes('DATABASE IS LOCKED') ||
+    code.includes('SQLITE_BUSY')
+  );
+}
+
+function sleepSync(ms: number): void {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    // short synchronous spin for rare busy backoff inside sync node:sqlite driver
+  }
+}
+
+export class SqliteWorkspaceStore implements WorkspaceStore {
+  private readonly db: DatabaseSync;
+  private readonly maxBusyRetries: number;
+  private onFaultPoint?: (point: FaultPoint, txLabel?: string) => void;
+  private closed = false;
+
+  constructor(opts: SqliteStoreOptions) {
+    this.db = new DatabaseSync(opts.dbPath);
+    this.maxBusyRetries = opts.maxBusyRetries ?? 5;
+    this.onFaultPoint = opts.onFaultPoint;
+
+    const busyTimeout = opts.busyTimeoutMs ?? 5000;
+    this.db.exec('PRAGMA foreign_keys = ON;');
+    this.db.exec(`PRAGMA busy_timeout = ${Math.max(0, Math.floor(busyTimeout))};`);
+    if (opts.dbPath !== ':memory:') {
+      this.db.exec('PRAGMA journal_mode = WAL;');
+    }
+    this.db.exec('PRAGMA synchronous = FULL;');
+    this.db.exec(GATE_B0_SCHEMA_SQL);
+  }
+
+  /** Allows tests to attach/clear a fault injector on an open store. */
+  setFaultInjector(fn?: (point: FaultPoint, txLabel?: string) => void): void {
+    this.onFaultPoint = fn;
+  }
+
+  getRuntimePragmas(): SqlitePragmaSnapshot {
+    const fk = this.db.prepare('PRAGMA foreign_keys').get() as { foreign_keys: number };
+    const jm = this.db.prepare('PRAGMA journal_mode').get() as { journal_mode: string };
+    const sy = this.db.prepare('PRAGMA synchronous').get() as { synchronous: number };
+    const bt = this.db.prepare('PRAGMA busy_timeout').get() as { timeout?: number; busy_timeout?: number };
+    return {
+      foreignKeys: fk.foreign_keys,
+      journalMode: jm.journal_mode,
+      synchronous: sy.synchronous,
+      busyTimeout: bt.timeout ?? bt.busy_timeout ?? 0,
+    };
+  }
+
+  close(): void {
+    if (!this.closed) {
+      this.db.close();
+      this.closed = true;
+    }
+  }
+
+  checkStorageIntegrity(): StorageIntegrityReport {
+    const qcRow = this.db.prepare('PRAGMA quick_check').get() as { quick_check: string } | undefined;
+    const quickCheck = qcRow?.quick_check ?? 'unknown';
+    const fkRows = this.db.prepare('PRAGMA foreign_key_check').all() as Array<Record<string, unknown>>;
+    const details: string[] = [];
+    if (quickCheck !== 'ok') {
+      details.push(`quick_check=${quickCheck}`);
+    }
+    if (fkRows.length > 0) {
+      details.push(`foreign_key_violations=${fkRows.length}`);
+    }
+    return {
+      ok: quickCheck === 'ok' && fkRows.length === 0,
+      quickCheck,
+      foreignKeyViolations: fkRows.length,
+      details,
+    };
+  }
+
+  runInWriteTransaction<T>(fn: (tx: StorageTx) => T, txLabel?: string): T {
+    let attempt = 0;
+    for (;;) {
+      try {
+        this.db.exec('BEGIN IMMEDIATE;');
+      } catch (err) {
+        if (isBusySqliteError(err) && attempt < this.maxBusyRetries) {
+          attempt += 1;
+          sleepSync(10 * attempt);
+          continue;
+        }
+        throw err;
+      }
+
+      const tx = this.createTxHandle(txLabel);
+      try {
+        const result = fn(tx);
+        this.triggerFault('before_commit', txLabel);
+        this.db.exec('COMMIT;');
+        return result;
+      } catch (err) {
+        try {
+          this.db.exec('ROLLBACK;');
+        } catch {
+          // Ignore rollback error if transaction was already aborted by SQLite
+        }
+        if (isBusySqliteError(err) && attempt < this.maxBusyRetries) {
+          attempt += 1;
+          sleepSync(10 * attempt);
+          continue;
+        }
+        throw err;
+      }
+    }
+  }
+
+  // --- StorageReadOps ---
+
+  getWorkspace(workspaceId: string): WorkspaceRef | null {
+    const row = this.db
+      .prepare('SELECT id, name, created_at FROM workspaces WHERE id = ?')
+      .get(workspaceId) as { id: string; name: string; created_at: string } | undefined;
+    if (!row) return null;
+    return { id: row.id, name: row.name, createdAt: row.created_at };
+  }
+
+  getObject(hash: string): StoredObject | null {
+    const row = this.db
+      .prepare('SELECT hash, kind, schema_version, payload_json FROM objects WHERE hash = ?')
+      .get(hash) as
+      | { hash: string; kind: string; schema_version: number; payload_json: string }
+      | undefined;
+    if (!row) return null;
+    return {
+      hash: row.hash,
+      kind: row.kind,
+      schemaVersion: row.schema_version,
+      payloadJson: row.payload_json,
+    };
+  }
+
+  getCommitRecord(
+    commitId: string,
+  ): { id: string; workspaceId: string; bodyHash: string; createdAt: string } | null {
+    const row = this.db
+      .prepare('SELECT id, workspace_id, body_hash, created_at FROM work_commits WHERE id = ?')
+      .get(commitId) as
+      | { id: string; workspace_id: string; body_hash: string; created_at: string }
+      | undefined;
+    if (!row) return null;
+    return {
+      id: row.id,
+      workspaceId: row.workspace_id,
+      bodyHash: row.body_hash,
+      createdAt: row.created_at,
+    };
+  }
+
+  getCommitParents(commitId: string): string[] {
+    const rows = this.db
+      .prepare('SELECT parent_id FROM commit_parents WHERE commit_id = ? ORDER BY ordinal ASC')
+      .all(commitId) as Array<{ parent_id: string }>;
+    return rows.map((r) => r.parent_id);
+  }
+
+  getRef(workspaceId: string, name: string): BranchRef | null {
+    const row = this.db
+      .prepare(
+        'SELECT workspace_id, name, head_commit_id, protected, version, updated_at FROM refs WHERE workspace_id = ? AND name = ?',
+      )
+      .get(workspaceId, name) as
+      | {
+          workspace_id: string;
+          name: string;
+          head_commit_id: string;
+          protected: number;
+          version: number;
+          updated_at: string;
+        }
+      | undefined;
+    if (!row) return null;
+    return {
+      workspaceId: row.workspace_id,
+      name: row.name,
+      headCommitId: row.head_commit_id,
+      protected: row.protected === 1,
+      version: row.version,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  listRefs(workspaceId: string): BranchRef[] {
+    const rows = this.db
+      .prepare(
+        'SELECT workspace_id, name, head_commit_id, protected, version, updated_at FROM refs WHERE workspace_id = ? ORDER BY name ASC',
+      )
+      .all(workspaceId) as Array<{
+      workspace_id: string;
+      name: string;
+      head_commit_id: string;
+      protected: number;
+      version: number;
+      updated_at: string;
+    }>;
+    return rows.map((row) => ({
+      workspaceId: row.workspace_id,
+      name: row.name,
+      headCommitId: row.head_commit_id,
+      protected: row.protected === 1,
+      version: row.version,
+      updatedAt: row.updated_at,
+    }));
+  }
+
+  getMessageEvent(messageId: string): MessageEvent | null {
+    const row = this.db
+      .prepare(
+        'SELECT id, workspace_id, session_id, parent_message_id, role, content_hash, created_at FROM message_events WHERE id = ?',
+      )
+      .get(messageId) as
+      | {
+          id: string;
+          workspace_id: string;
+          session_id: string;
+          parent_message_id: string | null;
+          role: MessageEvent['role'];
+          content_hash: string;
+          created_at: string;
+        }
+      | undefined;
+    if (!row) return null;
+    return {
+      id: row.id,
+      schemaVersion: CURRENT_SCHEMA_VERSION,
+      workspaceId: row.workspace_id,
+      sessionId: row.session_id,
+      parentMessageId: row.parent_message_id,
+      role: row.role,
+      contentHash: row.content_hash,
+      createdAt: row.created_at,
+    };
+  }
+
+  getExecution(executionId: string): Execution | null {
+    const row = this.db
+      .prepare(
+        `SELECT id, workspace_id, branch_name, session_id, start_commit_id, end_commit_id,
+                status, orphaned_artifact_hash, failure_reason, started_at, finished_at
+         FROM executions WHERE id = ?`,
+      )
+      .get(executionId) as
+      | {
+          id: string;
+          workspace_id: string;
+          branch_name: string;
+          session_id: string;
+          start_commit_id: string;
+          end_commit_id: string | null;
+          status: Execution['status'];
+          orphaned_artifact_hash: string | null;
+          failure_reason: string | null;
+          started_at: string;
+          finished_at: string | null;
+        }
+      | undefined;
+    if (!row) return null;
+    return this.mapExecution(row);
+  }
+
+  listExecutions(workspaceId: string, status?: Execution['status']): Execution[] {
+    const rows = (
+      status
+        ? this.db
+            .prepare(
+              `SELECT id, workspace_id, branch_name, session_id, start_commit_id, end_commit_id,
+                      status, orphaned_artifact_hash, failure_reason, started_at, finished_at
+               FROM executions WHERE workspace_id = ? AND status = ? ORDER BY started_at ASC, id ASC`,
+            )
+            .all(workspaceId, status)
+        : this.db
+            .prepare(
+              `SELECT id, workspace_id, branch_name, session_id, start_commit_id, end_commit_id,
+                      status, orphaned_artifact_hash, failure_reason, started_at, finished_at
+               FROM executions WHERE workspace_id = ? ORDER BY started_at ASC, id ASC`,
+            )
+            .all(workspaceId)
+    ) as Array<{
+      id: string;
+      workspace_id: string;
+      branch_name: string;
+      session_id: string;
+      start_commit_id: string;
+      end_commit_id: string | null;
+      status: Execution['status'];
+      orphaned_artifact_hash: string | null;
+      failure_reason: string | null;
+      started_at: string;
+      finished_at: string | null;
+    }>;
+    return rows.map((r) => this.mapExecution(r));
+  }
+
+  listExecutionChunks(executionId: string): ExecutionChunk[] {
+    const rows = this.db
+      .prepare(
+        'SELECT execution_id, seq, delta, created_at FROM execution_chunks WHERE execution_id = ? ORDER BY seq ASC',
+      )
+      .all(executionId) as Array<{
+      execution_id: string;
+      seq: number;
+      delta: string;
+      created_at: string;
+    }>;
+    return rows.map((r) => ({
+      executionId: r.execution_id,
+      seq: r.seq,
+      delta: r.delta,
+      createdAt: r.created_at,
+    }));
+  }
+
+  listAuditEvents(workspaceId: string): AuditEvent[] {
+    const rows = this.db
+      .prepare(
+        `SELECT a.id, o.payload_json
+         FROM audit_events a
+         JOIN objects o ON o.hash = a.event_hash
+         WHERE a.workspace_id = ?
+         ORDER BY a.created_at ASC, a.id ASC`,
+      )
+      .all(workspaceId) as Array<{ id: string; payload_json: string }>;
+    return rows.map((r) => {
+      const body = JSON.parse(r.payload_json) as Omit<AuditEvent, 'id'>;
+      return { id: r.id, ...body };
+    });
+  }
+
+  getIdempotency(workspaceId: string, key: string): IdempotencyRecord | null {
+    const row = this.db
+      .prepare(
+        'SELECT workspace_id, key, request_digest, result_json, created_at FROM idempotency WHERE workspace_id = ? AND key = ?',
+      )
+      .get(workspaceId, key) as
+      | {
+          workspace_id: string;
+          key: string;
+          request_digest: string;
+          result_json: string;
+          created_at: string;
+        }
+      | undefined;
+    if (!row) return null;
+    return {
+      workspaceId: row.workspace_id,
+      key: row.key,
+      requestDigest: row.request_digest,
+      resultJson: row.result_json,
+      createdAt: row.created_at,
+    };
+  }
+
+  private createTxHandle(txLabel?: string): StorageTx {
+    return {
+      getWorkspace: (id) => this.getWorkspace(id),
+      getObject: (hash) => this.getObject(hash),
+      getCommitRecord: (id) => this.getCommitRecord(id),
+      getCommitParents: (id) => this.getCommitParents(id),
+      getRef: (ws, name) => this.getRef(ws, name),
+      listRefs: (ws) => this.listRefs(ws),
+      getMessageEvent: (id) => this.getMessageEvent(id),
+      getExecution: (id) => this.getExecution(id),
+      listExecutions: (ws, status) => this.listExecutions(ws, status),
+      listExecutionChunks: (id) => this.listExecutionChunks(id),
+      listAuditEvents: (ws) => this.listAuditEvents(ws),
+      getIdempotency: (ws, key) => this.getIdempotency(ws, key),
+
+      insertWorkspace: (ws) => {
+        this.db
+          .prepare('INSERT INTO workspaces (id, name, created_at) VALUES (?, ?, ?)')
+          .run(ws.id, ws.name, ws.createdAt);
+      },
+
+      putObjectIfAbsent: (obj) => {
+        const existing = this.getObject(obj.hash);
+        if (existing) {
+          if (
+            existing.kind !== obj.kind ||
+            existing.schemaVersion !== obj.schemaVersion ||
+            existing.payloadJson !== obj.payloadJson
+          ) {
+            throw new InvariantViolationError(
+              `Hash collision or tampered object for ${obj.hash}`,
+            );
+          }
+          return;
+        }
+        this.db
+          .prepare(
+            'INSERT INTO objects (hash, kind, schema_version, payload_json) VALUES (?, ?, ?, ?)',
+          )
+          .run(obj.hash, obj.kind, obj.schemaVersion, obj.payloadJson);
+        this.triggerFault('after_put_object', txLabel);
+      },
+
+      insertCommit: (commit, bodyHash) => {
+        this.db
+          .prepare(
+            'INSERT INTO work_commits (id, workspace_id, kind, body_hash, created_at) VALUES (?, ?, ?, ?, ?)',
+          )
+          .run(commit.id, commit.workspaceId, commit.kind, bodyHash, commit.createdAt);
+        const parentStmt = this.db.prepare(
+          'INSERT INTO commit_parents (commit_id, parent_id, ordinal) VALUES (?, ?, ?)',
+        );
+        for (let ordinal = 0; ordinal < commit.parents.length; ordinal += 1) {
+          parentStmt.run(commit.id, commit.parents[ordinal]!, ordinal);
+        }
+        this.triggerFault('after_insert_commit', txLabel);
+      },
+
+      insertRef: (ref) => {
+        this.db
+          .prepare(
+            `INSERT INTO refs (workspace_id, name, head_commit_id, protected, version, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            ref.workspaceId,
+            ref.name,
+            ref.headCommitId,
+            ref.protected ? 1 : 0,
+            ref.version,
+            ref.updatedAt,
+          );
+      },
+
+      casUpdateRef: (workspaceId, branchName, expectedHead, newHead, updatedAt) => {
+        this.triggerFault('before_cas_ref', txLabel);
+        const res = this.db
+          .prepare(
+            `UPDATE refs
+             SET head_commit_id = ?, version = version + 1, updated_at = ?
+             WHERE workspace_id = ? AND name = ? AND head_commit_id = ?`,
+          )
+          .run(newHead, updatedAt, workspaceId, branchName, expectedHead);
+        const ok = Number(res.changes) === 1;
+        if (ok) {
+          this.triggerFault('after_cas_ref', txLabel);
+        }
+        return ok;
+      },
+
+      insertMessageEvent: (event) => {
+        this.db
+          .prepare(
+            `INSERT INTO message_events (id, workspace_id, session_id, parent_message_id, role, content_hash, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            event.id,
+            event.workspaceId,
+            event.sessionId,
+            event.parentMessageId,
+            event.role,
+            event.contentHash,
+            event.createdAt,
+          );
+        this.triggerFault('after_insert_message', txLabel);
+      },
+
+      insertExecution: (exec) => {
+        this.db
+          .prepare(
+            `INSERT INTO executions (
+               id, workspace_id, branch_name, session_id, start_commit_id, end_commit_id,
+               status, orphaned_artifact_hash, failure_reason, started_at, finished_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            exec.id,
+            exec.workspaceId,
+            exec.branchName,
+            exec.sessionId,
+            exec.startCommitId,
+            exec.endCommitId,
+            exec.status,
+            exec.orphanedArtifactHash,
+            exec.failureReason,
+            exec.startedAt,
+            exec.finishedAt,
+          );
+      },
+
+      updateExecution: (executionId, patch) => {
+        const res = this.db
+          .prepare(
+            `UPDATE executions
+             SET status = ?,
+                 end_commit_id = COALESCE(?, end_commit_id),
+                 orphaned_artifact_hash = COALESCE(?, orphaned_artifact_hash),
+                 failure_reason = ?,
+                 finished_at = ?
+             WHERE id = ? AND status = 'running'`,
+          )
+          .run(
+            patch.status,
+            patch.endCommitId ?? null,
+            patch.orphanedArtifactHash ?? null,
+            patch.failureReason ?? null,
+            patch.finishedAt,
+            executionId,
+          );
+        if (Number(res.changes) !== 1) {
+          throw new InvariantViolationError(
+            `Failed to transition execution ${executionId} from running to ${patch.status}`,
+          );
+        }
+        this.triggerFault('after_update_execution', txLabel);
+      },
+
+      insertExecutionChunk: (chunk) => {
+        this.db
+          .prepare(
+            'INSERT INTO execution_chunks (execution_id, seq, delta, created_at) VALUES (?, ?, ?, ?)',
+          )
+          .run(chunk.executionId, chunk.seq, chunk.delta, chunk.createdAt);
+      },
+
+      insertAuditEvent: (event, eventHash) => {
+        this.db
+          .prepare(
+            `INSERT INTO audit_events (id, workspace_id, branch_name, commit_id, execution_id, type, event_hash, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            event.id,
+            event.workspaceId,
+            event.branchName,
+            event.commitId,
+            event.executionId,
+            event.type,
+            eventHash,
+            event.createdAt,
+          );
+      },
+
+      insertIdempotency: (record) => {
+        this.db
+          .prepare(
+            `INSERT INTO idempotency (workspace_id, key, request_digest, result_json, created_at)
+             VALUES (?, ?, ?, ?, ?)`,
+          )
+          .run(
+            record.workspaceId,
+            record.key,
+            record.requestDigest,
+            record.resultJson,
+            record.createdAt,
+          );
+      },
+    };
+  }
+
+  private triggerFault(point: FaultPoint, txLabel?: string): void {
+    if (this.onFaultPoint) {
+      this.onFaultPoint(point, txLabel);
+    }
+  }
+
+  private mapExecution(row: {
+    id: string;
+    workspace_id: string;
+    branch_name: string;
+    session_id: string;
+    start_commit_id: string;
+    end_commit_id: string | null;
+    status: Execution['status'];
+    orphaned_artifact_hash: string | null;
+    failure_reason: string | null;
+    started_at: string;
+    finished_at: string | null;
+  }): Execution {
+    return {
+      id: row.id,
+      workspaceId: row.workspace_id,
+      branchName: row.branch_name,
+      sessionId: row.session_id,
+      startCommitId: row.start_commit_id,
+      endCommitId: row.end_commit_id,
+      status: row.status,
+      orphanedArtifactHash: row.orphaned_artifact_hash,
+      failureReason: row.failure_reason,
+      startedAt: row.started_at,
+      finishedAt: row.finished_at,
+    };
+  }
+}

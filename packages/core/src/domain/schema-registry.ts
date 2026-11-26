@@ -1,0 +1,152 @@
+import { UnsupportedSchemaVersionError, InvariantViolationError } from './errors.js';
+import type {
+  AuditEventBody,
+  MessageContent,
+  MessageEventBody,
+  StoredObject,
+  WorkCommitBody,
+} from './types.js';
+import { hashCanonicalObject } from '../hash/sha256.js';
+
+export type ObjectDecoder<T = unknown> = (raw: unknown) => T;
+
+/**
+ * Versioned object decoder registry (ADR-007).
+ * Historical objects are decoded by their recorded schemaVersion without
+ * rewriting or re-hashing historical commits when new schema versions are added.
+ */
+export class SchemaDecoderRegistry {
+  private readonly decoders = new Map<string, ObjectDecoder>();
+
+  register<T>(kind: string, schemaVersion: number, decoder: ObjectDecoder<T>): void {
+    this.decoders.set(`${kind}:v${schemaVersion}`, decoder);
+  }
+
+  decode<T = unknown>(obj: StoredObject, verifyHash = true): T {
+    const key = `${obj.kind}:v${obj.schemaVersion}`;
+    const decoder = this.decoders.get(key);
+    if (!decoder) {
+      throw new UnsupportedSchemaVersionError(obj.kind, obj.schemaVersion);
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(obj.payloadJson);
+    } catch {
+      throw new InvariantViolationError(`Corrupt JSON payload for object ${obj.hash}`);
+    }
+    if (verifyHash) {
+      const computed = hashCanonicalObject(obj.kind, obj.schemaVersion, parsed).hash;
+      if (computed !== obj.hash) {
+        throw new InvariantViolationError(
+          `Content hash mismatch for ${obj.kind} v${obj.schemaVersion}: stored ${obj.hash}, computed ${computed}`,
+        );
+      }
+    }
+    return decoder(parsed) as T;
+  }
+}
+
+function asRecord(raw: unknown, label: string): Record<string, unknown> {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new InvariantViolationError(`Expected object for ${label}`);
+  }
+  return raw as Record<string, unknown>;
+}
+
+export function createDefaultSchemaRegistry(): SchemaDecoderRegistry {
+  const reg = new SchemaDecoderRegistry();
+
+  // v1 legacy WorkCommit decoder (for schema evolution forward-compatibility, ADR-007)
+  // Decodes v1 commits into the v2 runtime shape WITHOUT modifying their stored v1 hash.
+  reg.register<WorkCommitBody>('work_commit', 1, (raw) => {
+    const r = asRecord(raw, 'work_commit:v1');
+    const heads = (r['conversationHeads'] as Record<string, string> | undefined) ?? {};
+    const sessionIds = Object.keys(heads).sort();
+    const activeSessionId = sessionIds[0] ?? 'legacy-session';
+    return {
+      schemaVersion: 1,
+      kind: 'knowledge_integration',
+      parents: (r['parents'] as string[]) ?? [],
+      workspaceId: String(r['workspaceId'] ?? ''),
+      author: r['author'] as WorkCommitBody['author'],
+      createdAt: String(r['createdAt'] ?? ''),
+      reason: String(r['reason'] ?? ''),
+      activeSessionId,
+      activeConversationHead: heads[activeSessionId],
+      knowledgeRoot: String(r['knowledgeRoot'] ?? ''),
+      contextPolicyRoot: String(r['contextPolicyRoot'] ?? ''),
+      compressionRoot: String(r['compressionRoot'] ?? ''),
+      evidenceRoot: String(r['evidenceRoot'] ?? ''),
+      auditEventIds: (r['auditEventIds'] as string[]) ?? [],
+      mergeProposalId: r['mergeProposalId'] as string | undefined,
+    };
+  });
+
+  // v2 WorkCommit decoder (v0.2.1 frozen contract)
+  reg.register<WorkCommitBody>('work_commit', 2, (raw) => {
+    const r = asRecord(raw, 'work_commit:v2');
+    return {
+      schemaVersion: 2,
+      kind: r['kind'] as WorkCommitBody['kind'],
+      parents: r['parents'] as string[],
+      workspaceId: r['workspaceId'] as string,
+      author: r['author'] as WorkCommitBody['author'],
+      createdAt: r['createdAt'] as string,
+      reason: r['reason'] as string,
+      activeSessionId: r['activeSessionId'] as string,
+      activeConversationHead: r['activeConversationHead'] as string | undefined,
+      archivedSessionHeads: r['archivedSessionHeads'] as Record<string, string> | undefined,
+      knowledgeRoot: r['knowledgeRoot'] as string,
+      contextPolicyRoot: r['contextPolicyRoot'] as string,
+      compressionRoot: r['compressionRoot'] as string,
+      evidenceRoot: r['evidenceRoot'] as string,
+      auditEventIds: r['auditEventIds'] as string[],
+      mergeProposalId: r['mergeProposalId'] as string | undefined,
+    };
+  });
+
+  reg.register<MessageContent>('message_content', 2, (raw) => {
+    const r = asRecord(raw, 'message_content:v2');
+    return {
+      schemaVersion: 2,
+      role: r['role'] as MessageContent['role'],
+      text: r['text'] as string,
+      metadata: r['metadata'] as Record<string, unknown> | undefined,
+    };
+  });
+
+  reg.register<MessageEventBody>('message_event', 2, (raw) => {
+    const r = asRecord(raw, 'message_event:v2');
+    return {
+      schemaVersion: 2,
+      workspaceId: r['workspaceId'] as string,
+      sessionId: r['sessionId'] as string,
+      parentMessageId: (r['parentMessageId'] as string | null) ?? null,
+      role: r['role'] as MessageEventBody['role'],
+      contentHash: r['contentHash'] as string,
+      createdAt: r['createdAt'] as string,
+    };
+  });
+
+  reg.register<AuditEventBody>('audit_event', 2, (raw) => {
+    const r = asRecord(raw, 'audit_event:v2');
+    return {
+      schemaVersion: 2,
+      workspaceId: r['workspaceId'] as string,
+      branchName: (r['branchName'] as string | null) ?? null,
+      commitId: (r['commitId'] as string | null) ?? null,
+      executionId: (r['executionId'] as string | null) ?? null,
+      type: r['type'] as string,
+      actor: r['actor'] as AuditEventBody['actor'],
+      details: (r['details'] as Record<string, unknown>) ?? {},
+      createdAt: r['createdAt'] as string,
+    };
+  });
+
+  reg.register<Record<string, unknown>>('empty_root', 2, (raw) => asRecord(raw, 'empty_root:v2'));
+  reg.register<Record<string, unknown>>('orphaned_execution_output', 2, (raw) =>
+    asRecord(raw, 'orphaned_execution_output:v2'),
+  );
+
+  return reg;
+}

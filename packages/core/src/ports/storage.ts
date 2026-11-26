@@ -1,0 +1,67 @@
+import type {
+  AuditEvent,
+  BranchRef,
+  Execution,
+  ExecutionChunk,
+  IdempotencyRecord,
+  MessageEvent,
+  StorageIntegrityReport,
+  StoredObject,
+  WorkCommit,
+  WorkspaceRef,
+} from '../domain/types.js';
+
+export interface StorageReadOps {
+  getWorkspace(workspaceId: string): WorkspaceRef | null;
+  getObject(hash: string): StoredObject | null;
+  getCommitRecord(commitId: string): { id: string; workspaceId: string; bodyHash: string; createdAt: string } | null;
+  getCommitParents(commitId: string): string[];
+  getRef(workspaceId: string, name: string): BranchRef | null;
+  listRefs(workspaceId: string): BranchRef[];
+  getMessageEvent(messageId: string): MessageEvent | null;
+  getExecution(executionId: string): Execution | null;
+  listExecutions(workspaceId: string, status?: Execution['status']): Execution[];
+  listExecutionChunks(executionId: string): ExecutionChunk[];
+  listAuditEvents(workspaceId: string): AuditEvent[];
+  getIdempotency(workspaceId: string, key: string): IdempotencyRecord | null;
+}
+
+export interface StorageTx extends StorageReadOps {
+  insertWorkspace(workspace: WorkspaceRef): void;
+  putObjectIfAbsent(obj: StoredObject): void;
+  insertCommit(commit: WorkCommit, bodyHash: string): void;
+  insertRef(ref: BranchRef): void;
+  /**
+   * Optimistic CAS ref update. Returns true if exactly 1 row matched expectedHead and updated.
+   */
+  casUpdateRef(
+    workspaceId: string,
+    branchName: string,
+    expectedHead: string,
+    newHead: string,
+    updatedAt: string,
+  ): boolean;
+  insertMessageEvent(event: MessageEvent): void;
+  insertExecution(execution: Execution): void;
+  updateExecution(
+    executionId: string,
+    patch: {
+      status: Execution['status'];
+      endCommitId?: string | null;
+      orphanedArtifactHash?: string | null;
+      failureReason?: string | null;
+      finishedAt: string;
+    },
+  ): void;
+  insertExecutionChunk(chunk: ExecutionChunk): void;
+  insertAuditEvent(event: AuditEvent, eventHash: string): void;
+  insertIdempotency(record: IdempotencyRecord): void;
+}
+
+export interface WorkspaceStore extends StorageReadOps {
+  /** Execute callback inside an atomic write transaction (e.g. BEGIN IMMEDIATE). */
+  runInWriteTransaction<T>(fn: (tx: StorageTx) => T, txLabel?: string): T;
+  /** Run storage-level integrity checks (e.g. PRAGMA quick_check & foreign_key_check). */
+  checkStorageIntegrity(): StorageIntegrityReport;
+  close(): void;
+}
