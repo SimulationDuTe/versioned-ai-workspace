@@ -3,6 +3,7 @@ import {
   CasConflictError,
   CompressionFidelityError,
   CompressionStaleError,
+  ContextBudgetExceededError,
   IdempotencyMismatchError,
   InvalidStateError,
   InvariantViolationError,
@@ -24,6 +25,32 @@ import type {
   CompressionAnchor,
 } from '../domain/compression.js';
 import { validateCompressionFidelity } from '../domain/compression.js';
+import type {
+  BlameStep,
+  CompileContextInput,
+  CompileContextResult,
+  CompiledContext,
+  CompiledContextInputBody,
+  ContextBudget,
+  ContextCompileRequest,
+  ContextExclusion,
+  ContextPrefixHashes,
+  ContextSourceMapEntry,
+  DynamicContext,
+  DynamicEvidenceEntry,
+  DynamicKnowledgeEntry,
+  DynamicMessageEntry,
+  DynamicSummaryEntry,
+  HostCoverage,
+  InputReceipt,
+  InputReceiptBody,
+  InputReceiptFilter,
+  InputReceiptWithExactInput,
+  KnowledgeSearchHit,
+  PreviewContextInput,
+  SearchAtResult,
+  WorkspacePrefixEntry,
+} from '../domain/context.js';
 import type { DagReader } from '../domain/dag.js';
 import { computeLowestCommonAncestor, isAncestorOrSelf } from '../domain/dag.js';
 import {
@@ -38,6 +65,7 @@ import type {
   KnowledgeRecord,
   KnowledgeRecordBody,
   KnowledgeRevisionInput,
+  KnowledgeKind,
   KnowledgeStatus,
   SourceFreshness,
   TrustAuthorization,
@@ -56,7 +84,11 @@ import type {
   MergeReviewRecord,
   MergeResolutionChoice,
 } from '../domain/merge.js';
-import type { SemanticMatcher } from '../ports/strategies.js';
+import type {
+  ContextSelectionCandidate,
+  ContextSelectionPolicy,
+  SemanticMatcher,
+} from '../ports/strategies.js';
 
 interface KnowledgeState {
   readonly root: string;
@@ -95,6 +127,12 @@ export interface WorkspaceServiceOptions {
   schemaRegistry?: SchemaDecoderRegistry;
   /** Optional second-stage semantic matcher (ADR-002). Never required for Gate B1. */
   semanticMatcher?: SemanticMatcher;
+  /** Optional deterministic token counter used by the Context Compiler (Gate B2). */
+  tokenCounter?: (text: string) => number;
+  /** Optional host selection policy for dynamic knowledge/evidence (Gate B2). */
+  contextSelectionPolicy?: ContextSelectionPolicy;
+  /** Default recent-message limit for dynamic context (Gate B2). */
+  defaultContextMessageLimit?: number;
 }
 
 export interface InitWorkspaceInput {
@@ -441,6 +479,9 @@ export class VersionedWorkspaceService {
   private readonly ids: IdGeneratorPort;
   private readonly registry: SchemaDecoderRegistry;
   private readonly semanticMatcher?: SemanticMatcher;
+  private readonly tokenCounter: (text: string) => number;
+  private readonly contextSelectionPolicy?: ContextSelectionPolicy;
+  private readonly defaultContextMessageLimit: number;
 
   constructor(opts: WorkspaceServiceOptions) {
     this.store = opts.store;
@@ -448,6 +489,9 @@ export class VersionedWorkspaceService {
     this.ids = opts.ids ?? new CounterIdGenerator();
     this.registry = opts.schemaRegistry ?? createDefaultSchemaRegistry();
     this.semanticMatcher = opts.semanticMatcher;
+    this.tokenCounter = opts.tokenCounter ?? defaultTokenCount;
+    this.contextSelectionPolicy = opts.contextSelectionPolicy;
+    this.defaultContextMessageLimit = Math.max(0, opts.defaultContextMessageLimit ?? 8);
   }
 
   initWorkspace(input: InitWorkspaceInput): InitWorkspaceResult {
@@ -2873,10 +2917,846 @@ export class VersionedWorkspaceService {
     return this.store.listCompressionProposals(input.workspaceId, input.branch);
   }
 
+  // -----------------------------------------------------------------------
+  // Gate B2 — version-safe search, context compiler, receipts and blame
+  // -----------------------------------------------------------------------
+
+  searchAt(input: {
+    workspaceId: string;
+    ref: string;
+    query: string;
+    limit?: number;
+    kinds?: readonly KnowledgeKind[];
+    statuses?: readonly KnowledgeStatus[];
+  }): SearchAtResult {
+    this.requireWorkspace(this.store, input.workspaceId);
+    const commit = this.resolveCommitAtRef(this.store, input.workspaceId, input.ref);
+    const state = this.loadKnowledgeState(this.store, commit);
+    const effective = computeEffectiveStatuses(state.records);
+    const byRevision = new Map<string, KnowledgeSearchHit>();
+    for (const record of state.records.values()) {
+      const status = effective.get(record.identity.logicalId)?.status ?? record.status;
+      if (input.kinds && input.kinds.length > 0 && !input.kinds.includes(record.kind)) continue;
+      if (input.statuses && input.statuses.length > 0 && !input.statuses.includes(status)) continue;
+      byRevision.set(record.revisionId, {
+        logicalId: record.identity.logicalId,
+        revisionId: record.revisionId,
+        kind: record.kind,
+        status,
+        statement: record.statement,
+        score: 0,
+      });
+    }
+    const limit = Math.max(0, Math.floor(input.limit ?? 10));
+    const matchQuery = buildFtsMatchQuery(input.query);
+    if (!matchQuery || limit === 0 || byRevision.size === 0) {
+      return { workspaceId: input.workspaceId, commitId: commit.id, query: input.query, hits: [] };
+    }
+    const rawHits = this.store.searchKnowledgeRevisions({
+      matchQuery,
+      visibleRevisionIds: Array.from(byRevision.keys()).sort(),
+      limit,
+    });
+    const hits: KnowledgeSearchHit[] = [];
+    for (const hit of rawHits) {
+      const visibleRecord = byRevision.get(hit.revisionId);
+      if (!visibleRecord) continue;
+      hits.push({ ...visibleRecord, score: hit.score });
+      if (hits.length >= limit) break;
+    }
+    return { workspaceId: input.workspaceId, commitId: commit.id, query: input.query, hits };
+  }
+
+  previewContext(input: PreviewContextInput): CompiledContext {
+    this.requireWorkspace(this.store, input.workspaceId);
+    const target = this.resolveContextTarget(this.store, input.workspaceId, input.ref);
+    return this.compileContextAt(this.store, input, target, 'managed_portion_only');
+  }
+
+  compileContext(input: CompileContextInput): CompileContextResult {
+    const requestDigest = hashCanonicalObject('idempotency_request', 1, {
+      op: 'compileContext',
+      workspaceId: input.workspaceId,
+      ref: input.ref,
+      task: input.task,
+      hostPrefix: input.hostPrefix,
+      budget: input.budget,
+      executionId: input.executionId ?? null,
+      query: input.query ?? null,
+      kinds: input.kinds ?? [],
+      statuses: input.statuses ?? [],
+      limit: input.limit ?? null,
+      expectedHead: input.expectedHead ?? null,
+      hostCoverage: input.hostCoverage ?? 'managed_portion_only',
+      author: input.author,
+    }).hash;
+    const replayed = this.store.getIdempotency(input.workspaceId, input.idempotencyKey);
+    if (replayed) {
+      if (replayed.requestDigest !== requestDigest) {
+        throw new IdempotencyMismatchError(input.idempotencyKey);
+      }
+      return JSON.parse(replayed.resultJson) as CompileContextResult;
+    }
+
+    const createdAt = input.createdAt ?? this.clock.nowIso();
+    const result = this.store.runInWriteTransaction((tx) => {
+      this.requireWorkspace(tx, input.workspaceId);
+      const target = this.resolveContextTarget(tx, input.workspaceId, input.ref);
+      if (input.expectedHead && target.commit.id !== input.expectedHead) {
+        throw new CasConflictError(input.ref, input.expectedHead, target.commit.id);
+      }
+      if (input.idempotencyKey) {
+        const existing = this.checkIdempotency<CompileContextResult>(
+          tx,
+          input.workspaceId,
+          input.idempotencyKey,
+          requestDigest,
+        );
+        if (existing) return existing;
+      }
+
+      const hostCoverage: HostCoverage = input.hostCoverage ?? 'managed_portion_only';
+      const compiled = this.compileContextAt(tx, input, target, hostCoverage);
+      const exactInputBody: CompiledContextInputBody = {
+        schemaVersion: CURRENT_SCHEMA_VERSION,
+        workspaceId: input.workspaceId,
+        ref: input.ref,
+        branchName: target.branchName,
+        workspaceCommitId: target.commit.id,
+        executionId: input.executionId ?? null,
+        task: input.task,
+        hostPrefix: input.hostPrefix,
+        budget: input.budget,
+        hostCoverage,
+        limit: Math.max(0, Math.floor(input.limit ?? this.defaultContextMessageLimit)),
+        ...(input.query !== undefined ? { query: input.query } : {}),
+        ...(input.kinds ? { kinds: input.kinds } : {}),
+        ...(input.statuses ? { statuses: input.statuses } : {}),
+        workspacePrefix: compiled.workspacePrefix,
+        dynamicContext: compiled.dynamicContext,
+        prefixHashes: compiled.prefixHashes,
+        sourceMap: compiled.sourceMap,
+        excluded: compiled.excluded,
+      };
+      const exactInputObj = makeStoredObject(
+        'compiled_context_input',
+        CURRENT_SCHEMA_VERSION,
+        exactInputBody,
+      );
+      tx.putObjectIfAbsent(exactInputObj);
+
+      const inputHash = hashCanonicalObject(
+        'compiled_context_input',
+        CURRENT_SCHEMA_VERSION,
+        exactInputBody,
+      ).hash;
+
+      const receiptBody: InputReceiptBody = {
+        schemaVersion: CURRENT_SCHEMA_VERSION,
+        workspaceId: input.workspaceId,
+        branchName: target.branchName,
+        workspaceCommitId: target.commit.id,
+        executionId: input.executionId ?? null,
+        prefixHashes: compiled.prefixHashes,
+        inputHash,
+        exactInputRef: exactInputObj.hash,
+        sourceMap: compiled.sourceMap,
+        excluded: compiled.excluded,
+        hostCoverage,
+        usage: compiled.usage,
+        author: input.author,
+        createdAt,
+      };
+      const receiptObj = makeStoredObject('input_receipt', CURRENT_SCHEMA_VERSION, receiptBody);
+      tx.putObjectIfAbsent(receiptObj);
+      const receipt: InputReceipt = {
+        id: this.ids.nextId('rcpt'),
+        ...receiptBody,
+      };
+      tx.insertInputReceipt(receipt);
+
+      this.recordAudit(tx, {
+        schemaVersion: CURRENT_SCHEMA_VERSION,
+        workspaceId: input.workspaceId,
+        branchName: target.branchName,
+        commitId: target.commit.id,
+        executionId:
+          input.executionId && tx.getExecution(input.executionId) ? input.executionId : null,
+        type: 'context_compiled',
+        actor: input.author,
+        details: {
+          receiptId: receipt.id,
+          inputHash,
+          exactInputRef: exactInputObj.hash,
+          hostCoverage,
+          excludedCount: compiled.excluded.length,
+        },
+        createdAt,
+      });
+
+      const output: CompileContextResult = { context: compiled, receipt };
+      this.saveIdempotency(tx, input.workspaceId, input.idempotencyKey, requestDigest, output, createdAt);
+      return output;
+    }, 'compileContext');
+    return result;
+  }
+
+  getInputReceipt(input: {
+    workspaceId: string;
+    receiptId: string;
+  }): InputReceiptWithExactInput {
+    this.requireWorkspace(this.store, input.workspaceId);
+    const receipt = this.store.getInputReceipt(input.workspaceId, input.receiptId);
+    if (!receipt) throw new NotFoundError('InputReceipt', input.receiptId);
+    const exactObj = this.store.getObject(receipt.exactInputRef);
+    let exactInput: CompiledContextInputBody | null = null;
+    if (exactObj) {
+      exactInput = this.registry.decode<CompiledContextInputBody>(exactObj, true);
+    }
+    return { receipt, exactInput };
+  }
+
+  listInputReceipts(input: {
+    workspaceId: string;
+    commitId?: string;
+    branchName?: string;
+    executionId?: string;
+  }): readonly InputReceipt[] {
+    this.requireWorkspace(this.store, input.workspaceId);
+    const filter: InputReceiptFilter = {
+      ...(input.commitId ? { commitId: input.commitId } : {}),
+      ...(input.branchName ? { branchName: input.branchName } : {}),
+      ...(input.executionId ? { executionId: input.executionId } : {}),
+    };
+    return this.store.listInputReceipts(input.workspaceId, filter);
+  }
+
+  blame(input: { workspaceId: string; ref: string; logicalId: string }): readonly BlameStep[] {
+    this.requireWorkspace(this.store, input.workspaceId);
+    const target = this.resolveCommitAtRef(this.store, input.workspaceId, input.ref);
+    const order = this.collectCommitOrder(this.store, input.workspaceId, target);
+    const stateCache = new Map<string, KnowledgeState>();
+    const auditEvents = this.store.listAuditEvents(input.workspaceId);
+    const receipts = this.store.listInputReceipts(input.workspaceId);
+    const steps: BlameStep[] = [];
+
+    for (const commit of order) {
+      const state = this.loadKnowledgeStateCached(this.store, commit, stateCache);
+      const record = state.records.get(input.logicalId);
+      if (!record) continue;
+      const parentStates = commit.parents.map((parentId) => {
+        const parentCommit = this.loadVerifiedCommit(this.store, input.workspaceId, parentId);
+        return this.loadKnowledgeStateCached(this.store, parentCommit, stateCache);
+      });
+      const parentRevisionIds = parentStates.map(
+        (parentState) => parentState.records.get(input.logicalId)?.revisionId,
+      );
+      const changedFromAnyParent = parentRevisionIds.some(
+        (revisionId) => revisionId !== record.revisionId,
+      );
+      // A merge commit is a blame step whenever its resolved revision differs from ANY
+      // parent (including a conflict resolution that keeps the target side).
+      const isStep =
+        commit.parents.length === 0
+          ? true
+          : commit.parents.length > 1
+            ? changedFromAnyParent
+            : parentRevisionIds.length === 0 || changedFromAnyParent;
+      if (!isStep) continue;
+      steps.push({
+        commitId: commit.id,
+        commitKind: commit.kind,
+        author: commit.author,
+        createdAt: commit.createdAt,
+        revisionId: record.revisionId,
+        status: record.status,
+        ...(record.statusReason ? { statusReason: record.statusReason } : {}),
+        ...(record.reviewedBy ? { reviewedBy: record.reviewedBy } : {}),
+        ...(record.approvalBasis ? { approvalBasis: record.approvalBasis } : {}),
+        ...(commit.mergeProposalId ? { mergeProposalId: commit.mergeProposalId } : {}),
+        auditEventIds: auditEvents.filter((event) => event.commitId === commit.id).map((event) => event.id),
+        inputReceiptIds: receipts.filter((receipt) => receipt.workspaceCommitId === commit.id).map((receipt) => receipt.id),
+      });
+    }
+    return steps;
+  }
+
   private requireWorkspace(read: StorageReadOps, workspaceId: string): WorkspaceRef {
     const ws = read.getWorkspace(workspaceId);
     if (!ws) throw new NotFoundError('Workspace', workspaceId);
     return ws;
+  }
+
+  private resolveContextTarget(
+    read: StorageReadOps,
+    workspaceId: string,
+    ref: string,
+  ): { commit: WorkCommit; branchName: string | null } {
+    const branch = read.getRef(workspaceId, ref);
+    if (branch) {
+      return {
+        commit: this.loadVerifiedCommit(read, workspaceId, branch.headCommitId),
+        branchName: branch.name,
+      };
+    }
+    return { commit: this.loadVerifiedCommit(read, workspaceId, ref), branchName: null };
+  }
+
+  private loadKnowledgeStateCached(
+    read: StorageReadOps,
+    commit: WorkCommit,
+    cache: Map<string, KnowledgeState>,
+  ): KnowledgeState {
+    const hit = cache.get(commit.id);
+    if (hit) return hit;
+    const state = this.loadKnowledgeState(read, commit);
+    cache.set(commit.id, state);
+    return state;
+  }
+
+  private collectCommitOrder(
+    read: StorageReadOps,
+    workspaceId: string,
+    target: WorkCommit,
+  ): readonly WorkCommit[] {
+    const ordered: WorkCommit[] = [];
+    const visited = new Set<string>();
+    const stack: Array<{ commitId: string; expanded: boolean }> = [{ commitId: target.id, expanded: false }];
+    while (stack.length > 0) {
+      const item = stack.pop()!;
+      if (item.expanded) {
+        if (!visited.has(item.commitId)) {
+          visited.add(item.commitId);
+          ordered.push(this.loadVerifiedCommit(read, workspaceId, item.commitId));
+        }
+        continue;
+      }
+      if (visited.has(item.commitId)) continue;
+      stack.push({ commitId: item.commitId, expanded: true });
+      const parents = read.getCommitParents(item.commitId);
+      for (let index = parents.length - 1; index >= 0; index -= 1) {
+        if (!visited.has(parents[index]!)) {
+          stack.push({ commitId: parents[index]!, expanded: false });
+        }
+      }
+    }
+    return ordered;
+  }
+
+  private countTokens(value: unknown): number {
+    const text = typeof value === 'string' ? value : JSON.stringify(value);
+    return Math.max(0, this.tokenCounter(text));
+  }
+
+  private compileContextAt(
+    read: StorageReadOps,
+    request: ContextCompileRequest,
+    target: { commit: WorkCommit; branchName: string | null },
+    hostCoverage: HostCoverage,
+  ): CompiledContext {
+    const startedAt = Date.now();
+    const budget = Math.max(0, Math.floor(request.budget.maxInputTokens));
+    const state = this.loadKnowledgeState(read, target.commit);
+    const effective = computeEffectiveStatuses(state.records);
+    const excluded: ContextExclusion[] = [];
+    const sourceMap: ContextSourceMapEntry[] = [];
+    sourceMap.push({ sourceId: 'host:prefix', section: 'hostPrefix' });
+    const workspacePrefix: WorkspacePrefixEntry[] = [];
+    const protectedConstraintIds: string[] = [];
+
+    const sortedRecords = Array.from(state.records.values()).sort((left, right) =>
+      left.identity.logicalId.localeCompare(right.identity.logicalId),
+    );
+    for (const record of sortedRecords) {
+      const status = effective.get(record.identity.logicalId)?.status ?? record.status;
+      if (isUntrustedRule(record)) {
+        excluded.push({
+          section: 'workspacePrefix',
+          reason: 'untrusted_rule_blocked',
+          logicalId: record.identity.logicalId,
+          revisionId: record.revisionId,
+          detail: `governed rule with sourceTrust ${record.sourceTrust} lacks human authorization`,
+        });
+        continue;
+      }
+      if (status === 'accepted') {
+        const untrusted =
+          record.sourceTrust !== 'user_direct' &&
+          (!record.reviewedBy || record.reviewedBy.kind !== 'human');
+        if (untrusted) {
+          excluded.push({
+            section: 'workspacePrefix',
+            reason: 'untrusted_rule_blocked',
+            logicalId: record.identity.logicalId,
+            revisionId: record.revisionId,
+            detail: `status accepted with sourceTrust ${record.sourceTrust} but no human authorization`,
+          });
+          continue;
+        }
+        workspacePrefix.push({
+          logicalId: record.identity.logicalId,
+          revisionId: record.revisionId,
+          kind: record.kind,
+          statement: record.statement,
+          instructionAuthority: record.instructionAuthority,
+          sourceTrust: record.sourceTrust,
+          critical: record.critical === true,
+        });
+        if (record.critical) protectedConstraintIds.push(record.identity.logicalId);
+        sourceMap.push({
+          sourceId: `knowledge:${record.revisionId}`,
+          section: 'workspacePrefix',
+          logicalId: record.identity.logicalId,
+          revisionId: record.revisionId,
+        });
+        continue;
+      }
+      if (status === 'needs_review') {
+        excluded.push({
+          section: 'workspacePrefix',
+          reason: 'needs_review',
+          logicalId: record.identity.logicalId,
+          revisionId: record.revisionId,
+          detail: record.statusReason ?? 'derived dependency invalidation',
+        });
+      } else if (isTerminalStatus(status)) {
+        excluded.push({
+          section: 'workspacePrefix',
+          reason: 'deprecated_or_superseded',
+          logicalId: record.identity.logicalId,
+          revisionId: record.revisionId,
+        });
+      }
+    }
+    const kindRank: Record<string, number> = { constraint: 0, decision: 1, fact: 2 };
+    workspacePrefix.sort((left, right) => {
+      const rank = (kindRank[left.kind] ?? 3) - (kindRank[right.kind] ?? 3);
+      return rank !== 0 ? rank : left.logicalId.localeCompare(right.logicalId);
+    });
+    protectedConstraintIds.sort();
+
+    const hostPrefixHash = hashCanonicalObject('context_host_prefix', CURRENT_SCHEMA_VERSION, request.hostPrefix)
+      .hash;
+    const workspacePrefixHash = hashCanonicalObject(
+      'context_workspace_prefix',
+      CURRENT_SCHEMA_VERSION,
+      workspacePrefix,
+    ).hash;
+
+    const hostTokens = this.countTokens(request.hostPrefix);
+    const workspaceTokens = workspacePrefix.reduce(
+      (sum, entry) => sum + this.countTokens(entry),
+      0,
+    );
+    const requiredTokens = hostTokens + workspaceTokens;
+    if (requiredTokens > budget) {
+      throw new ContextBudgetExceededError(requiredTokens, budget, protectedConstraintIds);
+    }
+    let remaining = budget - requiredTokens;
+
+    const dynamic: {
+      task: string | null;
+      summaries: DynamicSummaryEntry[];
+      knowledge: DynamicKnowledgeEntry[];
+      evidence: DynamicEvidenceEntry[];
+      messages: DynamicMessageEntry[];
+    } = {
+      task: null,
+      summaries: [],
+      knowledge: [],
+      evidence: [],
+      messages: [],
+    };
+
+    const taskTokens = this.countTokens(request.task);
+    if (taskTokens <= remaining) {
+      dynamic.task = request.task;
+      remaining -= taskTokens;
+      sourceMap.push({ sourceId: 'task', section: 'dynamicContext', note: 'current task' });
+    } else {
+      excluded.push({
+        section: 'dynamicContext',
+        reason: 'over_budget',
+        detail: `task requires ${taskTokens} tokens`,
+      });
+    }
+
+    const compression = this.loadCompressionManifest(read, target.commit);
+    const messages = this.reconstructMessages(read, request.workspaceId, target.commit.activeConversationHead);
+    const coveredMessageIds = new Set<string>();
+    for (const entry of compression.entries) {
+      const startIndex = messages.findIndex((message) => message.event.id === entry.sourceStartEventId);
+      const endIndex = messages.findIndex((message) => message.event.id === entry.sourceEndEventId);
+      if (startIndex >= 0 && endIndex >= startIndex) {
+        for (let index = startIndex; index <= endIndex; index += 1) {
+          coveredMessageIds.add(messages[index]!.event.id);
+        }
+      }
+      const summaryTokens = this.countTokens(entry.summary);
+      if (summaryTokens <= remaining) {
+        dynamic.summaries.push({
+          proposalId: entry.proposalId,
+          summary: entry.summary,
+          sourceStartEventId: entry.sourceStartEventId,
+          sourceEndEventId: entry.sourceEndEventId,
+        });
+        remaining -= summaryTokens;
+        sourceMap.push({
+          sourceId: `compression:${entry.proposalId}`,
+          section: 'dynamicContext',
+          proposalId: entry.proposalId,
+        });
+      } else {
+        excluded.push({
+          section: 'dynamicContext',
+          reason: 'over_budget',
+          proposalId: entry.proposalId,
+          detail: `summary requires ${summaryTokens} tokens`,
+        });
+      }
+    }
+
+    const candidates: ContextSelectionCandidate[] = sortedRecords
+      .map((record) => ({
+        record,
+        status: effective.get(record.identity.logicalId)?.status ?? record.status,
+      }))
+      .filter(({ status }) => status === 'proposed' || status === 'disputed' || status === 'needs_review')
+      .map(({ record, status }) => ({
+        logicalId: record.identity.logicalId,
+        revisionId: record.revisionId,
+        kind: record.kind,
+        status,
+        statement: record.statement,
+        sourceTrust: record.sourceTrust,
+        instructionAuthority: record.instructionAuthority,
+        critical: record.critical === true,
+      }));
+    const candidateById = new Map(candidates.map((candidate) => [candidate.revisionId, candidate]));
+    const recordByRevision = new Map(sortedRecords.map((record) => [record.revisionId, record]));
+    const allStatusesByRevision = new Map<string, { logicalId: string; status: KnowledgeStatus }>();
+    for (const record of sortedRecords) {
+      allStatusesByRevision.set(record.revisionId, {
+        logicalId: record.identity.logicalId,
+        status: effective.get(record.identity.logicalId)?.status ?? record.status,
+      });
+    }
+    const injectedWorkspaceRevisions = new Set(workspacePrefix.map((entry) => entry.revisionId));
+    let selectedRevisionIds: string[] = [];
+    if (this.contextSelectionPolicy) {
+      selectedRevisionIds = Array.from(
+        this.contextSelectionPolicy.select({
+          workspaceId: request.workspaceId,
+          commitId: target.commit.id,
+          task: request.task,
+          candidates,
+          limit: Math.max(0, Math.floor(request.limit ?? this.defaultContextMessageLimit)),
+        }),
+      );
+    } else {
+      selectedRevisionIds = candidates
+        .filter((candidate) => {
+          if (candidate.status !== 'proposed') return false;
+          const record = recordByRevision.get(candidate.revisionId);
+          if (!record) return false;
+          if (candidate.sourceTrust !== 'user_direct' && !hasHumanAuthorization(record)) {
+            return false;
+          }
+          if (candidate.instructionAuthority === 'governed_rule' && candidate.sourceTrust !== 'user_direct') {
+            return false;
+          }
+          return true;
+        })
+        .map((candidate) => candidate.revisionId);
+    }
+    selectedRevisionIds = Array.from(new Set(selectedRevisionIds));
+    for (const revisionId of selectedRevisionIds) {
+      if (injectedWorkspaceRevisions.has(revisionId)) continue;
+      const candidate = candidateById.get(revisionId);
+      if (!candidate) {
+        const known = allStatusesByRevision.get(revisionId);
+        if (known) {
+          excluded.push({
+            section: 'dynamicContext',
+            reason: known.status === 'needs_review'
+              ? 'needs_review'
+              : isTerminalStatus(known.status)
+                ? 'deprecated_or_superseded'
+                : 'policy_visibility_blocked',
+            logicalId: known.logicalId,
+            revisionId,
+            detail: `selection policy returned a revision with status ${known.status}`,
+          });
+        } else {
+          excluded.push({
+            section: 'dynamicContext',
+            reason: 'policy_visibility_blocked',
+            revisionId,
+            detail: 'selection policy returned a revision not visible at the target commit',
+          });
+        }
+        continue;
+      }
+      if (candidate.status === 'needs_review') {
+        excluded.push({
+          section: 'dynamicContext',
+          reason: 'needs_review',
+          logicalId: candidate.logicalId,
+          revisionId,
+        });
+        continue;
+      }
+      if (isTerminalStatus(candidate.status)) {
+        excluded.push({
+          section: 'dynamicContext',
+          reason: 'deprecated_or_superseded',
+          logicalId: candidate.logicalId,
+          revisionId,
+        });
+        continue;
+      }
+      if (candidate.status !== 'proposed' && candidate.status !== 'disputed') continue;
+      const record = recordByRevision.get(candidate.revisionId);
+      if (record && isUntrustedRule(record)) {
+        excluded.push({
+          section: 'dynamicContext',
+          reason: 'untrusted_rule_blocked',
+          logicalId: candidate.logicalId,
+          revisionId: candidate.revisionId,
+          detail: `sourceTrust ${candidate.sourceTrust} cannot supply ${candidate.instructionAuthority} without human authorization`,
+        });
+        continue;
+      }
+      const entry: DynamicKnowledgeEntry = {
+        logicalId: candidate.logicalId,
+        revisionId: candidate.revisionId,
+        kind: candidate.kind,
+        status: candidate.status,
+        statement: candidate.statement,
+        sourceTrust: candidate.sourceTrust,
+        instructionAuthority: candidate.instructionAuthority,
+        critical: candidate.critical,
+      };
+      const tokens = this.countTokens(entry);
+      if (tokens <= remaining) {
+        dynamic.knowledge.push(entry);
+        remaining -= tokens;
+        sourceMap.push({
+          sourceId: `knowledge:${candidate.revisionId}`,
+          section: 'dynamicContext',
+          logicalId: candidate.logicalId,
+          revisionId: candidate.revisionId,
+        });
+      } else {
+        excluded.push({
+          section: 'dynamicContext',
+          reason: 'over_budget',
+          logicalId: candidate.logicalId,
+          revisionId: candidate.revisionId,
+          detail: `dynamic knowledge requires ${tokens} tokens`,
+        });
+      }
+    }
+    // Critical constraints may never be silently dropped by a host policy.
+    for (const candidate of candidates) {
+      if (!candidate.critical) continue;
+      if (candidate.status === 'needs_review') continue;
+      if (dynamic.knowledge.some((entry) => entry.revisionId === candidate.revisionId)) continue;
+      const record = recordByRevision.get(candidate.revisionId);
+      if (record && hasUntrustedSource(record)) {
+        excluded.push({
+          section: 'dynamicContext',
+          reason: 'untrusted_rule_blocked',
+          logicalId: candidate.logicalId,
+          revisionId: candidate.revisionId,
+          detail: 'critical rule cannot bypass the human authorization trust boundary',
+        });
+        continue;
+      }
+      const entry: DynamicKnowledgeEntry = {
+        logicalId: candidate.logicalId,
+        revisionId: candidate.revisionId,
+        kind: candidate.kind,
+        status: candidate.status,
+        statement: candidate.statement,
+        sourceTrust: candidate.sourceTrust,
+        instructionAuthority: candidate.instructionAuthority,
+        critical: true,
+      };
+      const tokens = this.countTokens(entry);
+      if (tokens <= remaining) {
+        dynamic.knowledge.push(entry);
+        remaining -= tokens;
+        sourceMap.push({
+          sourceId: `knowledge:${candidate.revisionId}`,
+          section: 'dynamicContext',
+          logicalId: candidate.logicalId,
+          revisionId: candidate.revisionId,
+          note: 'critical retained despite selection policy',
+        });
+      } else {
+        excluded.push({
+          section: 'dynamicContext',
+          reason: 'over_budget',
+          logicalId: candidate.logicalId,
+          revisionId: candidate.revisionId,
+          detail: `critical dynamic knowledge requires ${tokens} tokens`,
+        });
+      }
+    }
+
+    if (request.query) {
+      const visibleRevisionIds = sortedRecords.map((record) => record.revisionId);
+      const matchQuery = buildFtsMatchQuery(request.query);
+      if (matchQuery) {
+        const hits = read.searchKnowledgeRevisions({
+          matchQuery,
+          visibleRevisionIds,
+          limit: Math.max(1, Math.floor(request.limit ?? 10)),
+          kinds: request.kinds,
+          statuses: request.statuses,
+        });
+        for (const hit of hits) {
+          const record = recordByRevision.get(hit.revisionId);
+          if (!record) continue;
+          if (injectedWorkspaceRevisions.has(record.revisionId)) continue;
+          const status = effective.get(record.identity.logicalId)?.status ?? record.status;
+          if (status === 'needs_review') {
+            excluded.push({
+              section: 'dynamicContext',
+              reason: 'needs_review',
+              logicalId: record.identity.logicalId,
+              revisionId: record.revisionId,
+            });
+            continue;
+          }
+          if (isTerminalStatus(status)) continue;
+          if (hasUntrustedSource(record)) {
+            excluded.push({
+              section: 'dynamicContext',
+              reason: 'untrusted_rule_blocked',
+              logicalId: record.identity.logicalId,
+              revisionId: record.revisionId,
+              detail: 'search evidence cannot bypass the human authorization trust boundary',
+            });
+            continue;
+          }
+          if (dynamic.evidence.some((entry) => entry.revisionId === record.revisionId)) continue;
+          if (dynamic.knowledge.some((entry) => entry.revisionId === record.revisionId)) continue;
+          const entry: DynamicEvidenceEntry = {
+            logicalId: record.identity.logicalId,
+            revisionId: record.revisionId,
+            kind: record.kind,
+            status,
+            statement: record.statement,
+            sourceTrust: record.sourceTrust,
+            instructionAuthority: record.instructionAuthority,
+            critical: record.critical === true,
+            score: hit.score,
+          };
+          const tokens = this.countTokens(entry);
+          if (tokens <= remaining) {
+            dynamic.evidence.push(entry);
+            remaining -= tokens;
+            sourceMap.push({
+              sourceId: `search:${record.revisionId}`,
+              section: 'dynamicContext',
+              logicalId: record.identity.logicalId,
+              revisionId: record.revisionId,
+            });
+          } else {
+            excluded.push({
+              section: 'dynamicContext',
+              reason: 'over_budget',
+              logicalId: record.identity.logicalId,
+              revisionId: record.revisionId,
+              detail: `evidence requires ${tokens} tokens`,
+            });
+          }
+        }
+      }
+    }
+
+    const messageLimit = Math.max(0, Math.floor(request.limit ?? this.defaultContextMessageLimit));
+    const uncovered = messages.filter((message) => !coveredMessageIds.has(message.event.id));
+    const tail = messageLimit > 0 ? uncovered.slice(-messageLimit) : [];
+    // Newest first: older messages are dropped before newer ones under budget pressure.
+    for (let index = tail.length - 1; index >= 0; index -= 1) {
+      const message = tail[index]!;
+      const entry: DynamicMessageEntry = {
+        messageId: message.event.id,
+        role: message.content.role,
+        text: message.content.text,
+      };
+      const tokens = this.countTokens(entry);
+      if (tokens <= remaining) {
+        dynamic.messages.unshift(entry);
+        remaining -= tokens;
+        sourceMap.push({
+          sourceId: `message:${message.event.id}`,
+          section: 'dynamicContext',
+          messageId: message.event.id,
+        });
+      } else {
+        excluded.push({
+          section: 'dynamicContext',
+          reason: 'over_budget',
+          messageId: message.event.id,
+          detail: `message requires ${tokens} tokens`,
+        });
+      }
+    }
+
+    const dynamicContext: DynamicContext = dynamic;
+    const injectedRevisionIds = new Set<string>([
+      ...workspacePrefix.map((entry) => entry.revisionId),
+      ...dynamic.knowledge.map((entry) => entry.revisionId),
+      ...dynamic.evidence.map((entry) => entry.revisionId),
+    ]);
+    for (const candidate of candidates) {
+      if (candidate.status !== 'proposed' && candidate.status !== 'disputed') continue;
+      if (injectedRevisionIds.has(candidate.revisionId)) continue;
+      if (excluded.some((entry) => entry.revisionId === candidate.revisionId)) continue;
+      excluded.push({
+        section: 'dynamicContext',
+        reason: 'unaccepted_status',
+        logicalId: candidate.logicalId,
+        revisionId: candidate.revisionId,
+        detail: `status ${candidate.status} was not selected for injection`,
+      });
+    }
+    const dynamicContextHash = hashCanonicalObject(
+      'context_dynamic',
+      CURRENT_SCHEMA_VERSION,
+      dynamicContext,
+    ).hash;
+    const prefixHashes: ContextPrefixHashes = {
+      hostPrefixHash,
+      workspacePrefixHash,
+      dynamicContextHash,
+    };
+    const inputTokens = budget - remaining;
+    const context: CompiledContext = {
+      schemaVersion: CURRENT_SCHEMA_VERSION,
+      workspaceId: request.workspaceId,
+      branchName: target.branchName,
+      workspaceCommitId: target.commit.id,
+      task: dynamic.task,
+      hostPrefix: request.hostPrefix,
+      workspacePrefix,
+      dynamicContext,
+      prefixHashes,
+      excluded,
+      sourceMap,
+      usage: {
+        inputTokens,
+        budgetTokens: budget,
+        cachedInputTokens: 0,
+        compileLatencyMs: Math.max(0, Date.now() - startedAt),
+      },
+    };
+    void hostCoverage;
+    return context;
   }
 
   private loadVerifiedCommit(read: StorageReadOps, workspaceId: string, commitId: string): WorkCommit {
@@ -3934,3 +4814,39 @@ function supersedesRelated(a: KnowledgeRecord, b: KnowledgeRecord): boolean {
   );
 }
 
+
+
+/** Deterministic dependency-free token estimate used when no counter is injected. */
+function defaultTokenCount(text: string): number {
+  return Math.ceil(text.length / 4);
+}
+
+/**
+ * Turns a user query into a conservative FTS5 MATCH expression.
+ * Every Unicode word is quoted so operators such as C++, env:prod, foo-bar and
+ * unbalanced quotes are treated as data; tokens are OR-combined.
+ */
+function buildFtsMatchQuery(query: string): string | null {
+  const words = query
+    .split(/[^\p{L}\p{N}_+#]+/u)
+    .map((word) => word.trim())
+    .filter((word) => word.length > 0);
+  if (words.length === 0) return null;
+  return words
+    .map((word) => `"${word.replace(/"/g, '""')}"`)
+    .join(' OR ');
+}
+
+function hasHumanAuthorization(record: KnowledgeRecord): boolean {
+  return record.reviewedBy?.kind === 'human';
+}
+
+/** Any non-user-direct record without explicit human authorization is untrusted. */
+function hasUntrustedSource(record: KnowledgeRecord): boolean {
+  return record.sourceTrust !== 'user_direct' && !hasHumanAuthorization(record);
+}
+
+/** Governed rules from an untrusted source require explicit human authorization. */
+function isUntrustedRule(record: KnowledgeRecord): boolean {
+  return hasUntrustedSource(record) && record.instructionAuthority === 'governed_rule';
+}

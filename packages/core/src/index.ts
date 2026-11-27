@@ -3,6 +3,7 @@ export * from './domain/types.js';
 export * from './domain/knowledge.js';
 export * from './domain/compression.js';
 export * from './domain/merge.js';
+export * from './domain/context.js';
 export * from './domain/dag.js';
 export * from './domain/dependency.js';
 export * from './domain/schema-registry.js';

@@ -8,6 +8,10 @@ import type {
 } from './types.js';
 import type { KnowledgeManifestBody, KnowledgeRecordBody } from './knowledge.js';
 import type { CompressionManifestBody } from './compression.js';
+import type {
+  CompiledContextInputBody,
+  InputReceiptBody,
+} from './context.js';
 import { hashCanonicalObject } from '../hash/sha256.js';
 
 export type ObjectDecoder<T = unknown> = (raw: unknown) => T;
@@ -195,6 +199,52 @@ export function createDefaultSchemaRegistry(): SchemaDecoderRegistry {
     return {
       schemaVersion: 2,
       entries: (r['entries'] as CompressionManifestBody['entries']) ?? [],
+    };
+  });
+
+  // Gate B2: exact compile input and immutable InputReceipt bodies.
+  reg.register<CompiledContextInputBody>('compiled_context_input', 2, (raw) => {
+    const r = asRecord(raw, 'compiled_context_input:v2');
+    return {
+      schemaVersion: 2,
+      workspaceId: r['workspaceId'] as string,
+      ref: r['ref'] as string,
+      branchName: (r['branchName'] as string | null) ?? null,
+      workspaceCommitId: r['workspaceCommitId'] as string,
+      executionId: (r['executionId'] as string | null) ?? null,
+      task: r['task'] as string,
+      hostPrefix: r['hostPrefix'] as CompiledContextInputBody['hostPrefix'],
+      budget: r['budget'] as CompiledContextInputBody['budget'],
+      hostCoverage: r['hostCoverage'] as CompiledContextInputBody['hostCoverage'],
+      limit: Number(r['limit'] ?? 8),
+      query: r['query'] as string | undefined,
+      kinds: r['kinds'] as CompiledContextInputBody['kinds'],
+      statuses: r['statuses'] as CompiledContextInputBody['statuses'],
+      workspacePrefix: (r['workspacePrefix'] as CompiledContextInputBody['workspacePrefix']) ?? [],
+      dynamicContext: r['dynamicContext'] as CompiledContextInputBody['dynamicContext'],
+      prefixHashes: r['prefixHashes'] as CompiledContextInputBody['prefixHashes'],
+      sourceMap: (r['sourceMap'] as CompiledContextInputBody['sourceMap']) ?? [],
+      excluded: (r['excluded'] as CompiledContextInputBody['excluded']) ?? [],
+    };
+  });
+
+  reg.register<InputReceiptBody>('input_receipt', 2, (raw) => {
+    const r = asRecord(raw, 'input_receipt:v2');
+    return {
+      schemaVersion: 2,
+      workspaceId: r['workspaceId'] as string,
+      branchName: (r['branchName'] as string | null) ?? null,
+      workspaceCommitId: r['workspaceCommitId'] as string,
+      executionId: (r['executionId'] as string | null) ?? null,
+      prefixHashes: r['prefixHashes'] as InputReceiptBody['prefixHashes'],
+      inputHash: r['inputHash'] as string,
+      exactInputRef: r['exactInputRef'] as string,
+      sourceMap: (r['sourceMap'] as InputReceiptBody['sourceMap']) ?? [],
+      excluded: (r['excluded'] as InputReceiptBody['excluded']) ?? [],
+      hostCoverage: r['hostCoverage'] as InputReceiptBody['hostCoverage'],
+      usage: r['usage'] as InputReceiptBody['usage'],
+      author: r['author'] as InputReceiptBody['author'],
+      createdAt: r['createdAt'] as string,
     };
   });
 

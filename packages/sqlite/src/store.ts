@@ -6,6 +6,10 @@ import {
   type BranchRef,
   type CompressionProposalRecord,
   type CompressionProposalStatus,
+  type InputReceipt,
+  type InputReceiptFilter,
+  type KnowledgeRevisionSearchInput,
+  type KnowledgeSearchHit,
   type Execution,
   type ExecutionChunk,
   type IdempotencyRecord,
@@ -499,6 +503,135 @@ export class SqliteWorkspaceStore implements WorkspaceStore {
     return rows.map((row) => JSON.parse(row.payload_json) as CompressionProposalRecord);
   }
 
+  // --- Gate B2 ---
+
+  searchKnowledgeRevisions(input: KnowledgeRevisionSearchInput): readonly KnowledgeSearchHit[] {
+    if (!input.matchQuery.trim() || input.limit <= 0 || input.visibleRevisionIds.length === 0) {
+      return [];
+    }
+    const where: string[] = [
+      'knowledge_revision_fts MATCH ?',
+      'revision_id IN (SELECT value FROM json_each(?))',
+    ];
+    const params: Array<string | number> = [input.matchQuery, JSON.stringify(input.visibleRevisionIds)];
+    if (input.kinds && input.kinds.length > 0) {
+      where.push('kind IN (SELECT value FROM json_each(?))');
+      params.push(JSON.stringify(input.kinds));
+    }
+    if (input.statuses && input.statuses.length > 0) {
+      where.push('status IN (SELECT value FROM json_each(?))');
+      params.push(JSON.stringify(input.statuses));
+    }
+    params.push(Math.max(0, Math.floor(input.limit)));
+    const rows = this.db
+      .prepare(
+        `SELECT revision_id, logical_id, kind, status, statement, bm25(knowledge_revision_fts) AS score
+         FROM knowledge_revision_fts
+         WHERE ${where.join(' AND ')}
+         ORDER BY score ASC, logical_id ASC, revision_id ASC
+         LIMIT ?`,
+      )
+      .all(...params) as Array<{
+      revision_id: string;
+      logical_id: string;
+      kind: KnowledgeSearchHit['kind'];
+      status: KnowledgeSearchHit['status'];
+      statement: string;
+      score: number;
+    }>;
+    return rows.map((row) => ({
+      logicalId: row.logical_id,
+      revisionId: row.revision_id,
+      kind: row.kind,
+      status: row.status,
+      statement: row.statement,
+      score: row.score,
+    }));
+  }
+
+  getInputReceipt(workspaceId: string, receiptId: string): InputReceipt | null {
+    const row = this.db
+      .prepare('SELECT id, payload_json FROM input_receipts WHERE workspace_id = ? AND id = ?')
+      .get(workspaceId, receiptId) as { id: string; payload_json: string } | undefined;
+    if (!row) return null;
+    const body = JSON.parse(row.payload_json) as Omit<InputReceipt, 'id'>;
+    return { id: row.id, ...body };
+  }
+
+  listInputReceipts(workspaceId: string, filter?: InputReceiptFilter): InputReceipt[] {
+    const where: string[] = ['workspace_id = ?'];
+    const params: string[] = [workspaceId];
+    if (filter?.commitId) {
+      where.push('workspace_commit_id = ?');
+      params.push(filter.commitId);
+    }
+    if (filter?.branchName) {
+      where.push('branch_name = ?');
+      params.push(filter.branchName);
+    }
+    if (filter?.executionId) {
+      where.push('execution_id = ?');
+      params.push(filter.executionId);
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT id, payload_json FROM input_receipts
+         WHERE ${where.join(' AND ')}
+         ORDER BY created_at ASC, id ASC`,
+      )
+      .all(...params) as Array<{ id: string; payload_json: string }>;
+    return rows.map((row) => ({
+      id: row.id,
+      ...(JSON.parse(row.payload_json) as Omit<InputReceipt, 'id'>),
+    }));
+  }
+
+  rebuildSearchIndex(): number {
+    return this.runInWriteTransaction(() => {
+      this.db.exec('DELETE FROM knowledge_revision_fts;');
+      this.db.exec('DELETE FROM knowledge_revision_indexed;');
+      const rows = this.db
+        .prepare("SELECT hash, payload_json FROM objects WHERE kind = 'knowledge_record' ORDER BY hash ASC")
+        .all() as Array<{ hash: string; payload_json: string }>;
+      let count = 0;
+      for (const row of rows) {
+        if (this.indexKnowledgeRevision(row.hash, row.payload_json)) count += 1;
+      }
+      return count;
+    }, 'rebuildSearchIndex');
+  }
+
+  private indexKnowledgeRevision(revisionId: string, payloadJson: string): boolean {
+    const meta = this.db
+      .prepare('INSERT OR IGNORE INTO knowledge_revision_indexed (revision_id) VALUES (?)')
+      .run(revisionId);
+    if (Number(meta.changes) !== 1) return false;
+    const body = JSON.parse(payloadJson) as {
+      identity?: { logicalId?: string; slotKey?: string; scopeKey?: string };
+      kind?: string;
+      status?: string;
+      statement?: string;
+      tags?: readonly string[];
+    };
+    this.db
+      .prepare(
+        `INSERT INTO knowledge_revision_fts
+           (revision_id, logical_id, slot_key, scope_key, kind, statement, tags_text, status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        revisionId,
+        body.identity?.logicalId ?? '',
+        body.identity?.slotKey ?? '',
+        body.identity?.scopeKey ?? '',
+        body.kind ?? '',
+        body.statement ?? '',
+        (body.tags ?? []).join(' '),
+        body.status ?? '',
+      );
+    return true;
+  }
+
   private createTxHandle(txLabel?: string): StorageTx {
     return {
       getWorkspace: (id) => this.getWorkspace(id),
@@ -518,6 +651,9 @@ export class SqliteWorkspaceStore implements WorkspaceStore {
       listMergeReviews: (id) => this.listMergeReviews(id),
       getCompressionProposal: (id) => this.getCompressionProposal(id),
       listCompressionProposals: (ws, branch) => this.listCompressionProposals(ws, branch),
+      searchKnowledgeRevisions: (input) => this.searchKnowledgeRevisions(input),
+      getInputReceipt: (ws, id) => this.getInputReceipt(ws, id),
+      listInputReceipts: (ws, filter) => this.listInputReceipts(ws, filter),
 
       insertWorkspace: (ws) => {
         this.db
@@ -537,6 +673,9 @@ export class SqliteWorkspaceStore implements WorkspaceStore {
               `Hash collision or tampered object for ${obj.hash}`,
             );
           }
+          if (obj.kind === 'knowledge_record') {
+            this.indexKnowledgeRevision(obj.hash, obj.payloadJson);
+          }
           return;
         }
         this.db
@@ -544,6 +683,9 @@ export class SqliteWorkspaceStore implements WorkspaceStore {
             'INSERT INTO objects (hash, kind, schema_version, payload_json) VALUES (?, ?, ?, ?)',
           )
           .run(obj.hash, obj.kind, obj.schemaVersion, obj.payloadJson);
+        if (obj.kind === 'knowledge_record') {
+          this.indexKnowledgeRevision(obj.hash, obj.payloadJson);
+        }
         this.triggerFault('after_put_object', txLabel);
       },
 
@@ -700,6 +842,29 @@ export class SqliteWorkspaceStore implements WorkspaceStore {
             record.requestDigest,
             record.resultJson,
             record.createdAt,
+          );
+      },
+
+      insertInputReceipt: (receipt) => {
+        const { id, ...body } = receipt;
+        this.db
+          .prepare(
+            `INSERT INTO input_receipts (
+               id, workspace_id, branch_name, workspace_commit_id, execution_id,
+               input_hash, exact_input_ref, host_coverage, payload_json, created_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            id,
+            receipt.workspaceId,
+            receipt.branchName,
+            receipt.workspaceCommitId,
+            receipt.executionId,
+            receipt.inputHash,
+            receipt.exactInputRef,
+            receipt.hostCoverage,
+            JSON.stringify(body),
+            receipt.createdAt,
           );
       },
 

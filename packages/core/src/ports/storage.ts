@@ -20,6 +20,20 @@ import type {
   CompressionProposalRecord,
   CompressionProposalStatus,
 } from '../domain/compression.js';
+import type {
+  InputReceipt,
+  InputReceiptFilter,
+  KnowledgeSearchHit,
+} from '../domain/context.js';
+import type { KnowledgeKind, KnowledgeStatus } from '../domain/knowledge.js';
+
+export interface KnowledgeRevisionSearchInput {
+  readonly matchQuery: string;
+  readonly visibleRevisionIds: readonly string[];
+  readonly limit: number;
+  readonly kinds?: readonly KnowledgeKind[];
+  readonly statuses?: readonly KnowledgeStatus[];
+}
 
 export interface StorageReadOps {
   getWorkspace(workspaceId: string): WorkspaceRef | null;
@@ -40,6 +54,10 @@ export interface StorageReadOps {
   listMergeReviews(proposalId: string): MergeReviewRecord[];
   getCompressionProposal(proposalId: string): CompressionProposalRecord | null;
   listCompressionProposals(workspaceId: string, branchName?: string): CompressionProposalRecord[];
+  // Gate B2
+  searchKnowledgeRevisions(input: KnowledgeRevisionSearchInput): readonly KnowledgeSearchHit[];
+  getInputReceipt(workspaceId: string, receiptId: string): InputReceipt | null;
+  listInputReceipts(workspaceId: string, filter?: InputReceiptFilter): InputReceipt[];
 }
 
 export interface MergeProposalPatch {
@@ -95,6 +113,8 @@ export interface StorageTx extends StorageReadOps {
       readonly updatedAt: string;
     },
   ): void;
+  // Gate B2
+  insertInputReceipt(receipt: InputReceipt): void;
 }
 
 export interface WorkspaceStore extends StorageReadOps {
@@ -102,5 +122,7 @@ export interface WorkspaceStore extends StorageReadOps {
   runInWriteTransaction<T>(fn: (tx: StorageTx) => T, txLabel?: string): T;
   /** Run storage-level integrity checks (e.g. PRAGMA quick_check & foreign_key_check). */
   checkStorageIntegrity(): StorageIntegrityReport;
+  /** Rebuild the derived FTS index from authoritative immutable objects. */
+  rebuildSearchIndex(): number;
   close(): void;
 }

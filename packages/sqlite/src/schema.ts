@@ -145,6 +145,47 @@ CREATE TABLE IF NOT EXISTS compression_proposals (
 CREATE INDEX IF NOT EXISTS idx_compression_proposals_ws ON compression_proposals(workspace_id, branch_name, status);
 
 -- ============================================================================
+-- Gate B2: derived version-safe FTS5 index (rebuildable, not authoritative)
+-- ============================================================================
+
+CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_revision_fts USING fts5(
+  revision_id UNINDEXED,
+  logical_id,
+  slot_key,
+  scope_key,
+  kind,
+  statement,
+  tags_text,
+  status UNINDEXED,
+  tokenize = 'unicode61'
+);
+
+CREATE TABLE IF NOT EXISTS knowledge_revision_indexed (
+  revision_id TEXT PRIMARY KEY
+);
+
+-- Authoritative Context Receipt rows are append-only.
+CREATE TABLE IF NOT EXISTS input_receipts (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+  branch_name TEXT,
+  workspace_commit_id TEXT NOT NULL REFERENCES work_commits(id),
+  execution_id TEXT,
+  input_hash TEXT NOT NULL,
+  exact_input_ref TEXT NOT NULL,
+  host_coverage TEXT NOT NULL CHECK (host_coverage IN ('full', 'managed_portion_only')),
+  payload_json TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_input_receipts_ws_commit
+  ON input_receipts(workspace_id, workspace_commit_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_input_receipts_ws_branch
+  ON input_receipts(workspace_id, branch_name, created_at);
+CREATE INDEX IF NOT EXISTS idx_input_receipts_ws_execution
+  ON input_receipts(workspace_id, execution_id, created_at);
+
+
+-- ============================================================================
 -- Gate B1 database-level immutability: recorded reviews are append-only
 -- ============================================================================
 
@@ -158,6 +199,18 @@ CREATE TRIGGER IF NOT EXISTS trg_merge_reviews_no_delete
 BEFORE DELETE ON merge_reviews
 BEGIN
   SELECT RAISE(ABORT, 'IMMUTABLE: merge_reviews cannot be deleted');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_input_receipts_no_update
+BEFORE UPDATE ON input_receipts
+BEGIN
+  SELECT RAISE(ABORT, 'IMMUTABLE: input_receipts cannot be updated');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_input_receipts_no_delete
+BEFORE DELETE ON input_receipts
+BEGIN
+  SELECT RAISE(ABORT, 'IMMUTABLE: input_receipts cannot be deleted');
 END;
 
 -- ============================================================================

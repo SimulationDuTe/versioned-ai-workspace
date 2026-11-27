@@ -133,6 +133,27 @@ export class CompressionStaleError extends VawError {
   }
 }
 
+export class ContextBudgetExceededError extends VawError {
+  readonly requiredTokens: number;
+  readonly budgetTokens: number;
+  readonly protectedConstraintIds: readonly string[];
+
+  constructor(
+    requiredTokens: number,
+    budgetTokens: number,
+    protectedConstraintIds: readonly string[],
+  ) {
+    super(
+      'CONTEXT_BUDGET_EXCEEDED',
+      `Context budget ${budgetTokens} tokens cannot fit required host/workspace prefixes (${requiredTokens} tokens); protected constraints: ${protectedConstraintIds.join(', ') || '<none>'}`,
+    );
+    this.name = 'ContextBudgetExceededError';
+    this.requiredTokens = requiredTokens;
+    this.budgetTokens = budgetTokens;
+    this.protectedConstraintIds = protectedConstraintIds;
+  }
+}
+
 export class UnsupportedSchemaVersionError extends VawError {
   readonly objectKind: string;
   readonly schemaVersion: number;

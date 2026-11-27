@@ -25,6 +25,33 @@ export interface SemanticMatcher {
   proposePossibleConflicts(input: SemanticMatcherInput): readonly PossibleConflictCandidate[];
 }
 
+export interface ContextSelectionCandidate {
+  readonly logicalId: string;
+  readonly revisionId: string;
+  readonly kind: 'decision' | 'constraint' | 'fact';
+  readonly status: 'proposed' | 'disputed' | 'needs_review' | 'accepted' | 'deprecated' | 'superseded';
+  readonly statement: string;
+  readonly sourceTrust: KnowledgeRecord['sourceTrust'];
+  readonly instructionAuthority: KnowledgeRecord['instructionAuthority'];
+  readonly critical: boolean;
+}
+
+export interface ContextSelectionPolicyInput {
+  readonly workspaceId: string;
+  readonly commitId: string;
+  readonly task: string;
+  readonly candidates: readonly ContextSelectionCandidate[];
+  readonly limit: number;
+}
+
+/**
+ * Optional host policy for ordering/filtering version-visible dynamic knowledge.
+ * Core still enforces visibility, status and critical-constraint retention afterwards.
+ */
+export interface ContextSelectionPolicy {
+  select(input: ContextSelectionPolicyInput): readonly string[];
+}
+
 export interface CompressionGenerateInput {
   readonly branchName: string;
   readonly baseCommitId: string;
