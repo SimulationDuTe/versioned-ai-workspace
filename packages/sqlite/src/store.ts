@@ -4,9 +4,15 @@ import {
   InvariantViolationError,
   type AuditEvent,
   type BranchRef,
+  type CompressionProposalRecord,
+  type CompressionProposalStatus,
   type Execution,
   type ExecutionChunk,
   type IdempotencyRecord,
+  type MergeProposalPatch,
+  type MergeProposalRecord,
+  type MergeProposalState,
+  type MergeReviewRecord,
   type MessageEvent,
   type StorageIntegrityReport,
   type StorageTx,
@@ -408,6 +414,91 @@ export class SqliteWorkspaceStore implements WorkspaceStore {
     };
   }
 
+  getMergeProposal(proposalId: string): MergeProposalRecord | null {
+    const row = this.db
+      .prepare('SELECT payload_json FROM merge_proposals WHERE id = ?')
+      .get(proposalId) as { payload_json: string } | undefined;
+    if (!row) return null;
+    return JSON.parse(row.payload_json) as MergeProposalRecord;
+  }
+
+  listMergeProposals(workspaceId: string, state?: MergeProposalState): MergeProposalRecord[] {
+    const rows = (
+      state
+        ? this.db
+            .prepare(
+              'SELECT payload_json FROM merge_proposals WHERE workspace_id = ? AND state = ? ORDER BY created_at ASC, id ASC',
+            )
+            .all(workspaceId, state)
+        : this.db
+            .prepare(
+              'SELECT payload_json FROM merge_proposals WHERE workspace_id = ? ORDER BY created_at ASC, id ASC',
+            )
+            .all(workspaceId)
+    ) as Array<{ payload_json: string }>;
+    return rows.map((row) => JSON.parse(row.payload_json) as MergeProposalRecord);
+  }
+
+  listMergeReviews(proposalId: string): MergeReviewRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id, proposal_id, workspace_id, proposal_digest, base_commit_id, source_head, target_head,
+                decision, reviewer_json, comment, created_at
+         FROM merge_reviews WHERE proposal_id = ? ORDER BY created_at ASC, id ASC`,
+      )
+      .all(proposalId) as Array<{
+      id: string;
+      proposal_id: string;
+      workspace_id: string;
+      proposal_digest: string;
+      base_commit_id: string;
+      source_head: string;
+      target_head: string;
+      decision: MergeReviewRecord['decision'];
+      reviewer_json: string;
+      comment: string | null;
+      created_at: string;
+    }>;
+    return rows.map((row) => ({
+      id: row.id,
+      proposalId: row.proposal_id,
+      workspaceId: row.workspace_id,
+      proposalDigest: row.proposal_digest,
+      baseCommitId: row.base_commit_id,
+      sourceHead: row.source_head,
+      targetHead: row.target_head,
+      decision: row.decision,
+      reviewer: JSON.parse(row.reviewer_json) as MergeReviewRecord['reviewer'],
+      ...(row.comment !== null ? { comment: row.comment } : {}),
+      createdAt: row.created_at,
+    }));
+  }
+
+  getCompressionProposal(proposalId: string): CompressionProposalRecord | null {
+    const row = this.db
+      .prepare('SELECT payload_json FROM compression_proposals WHERE id = ?')
+      .get(proposalId) as { payload_json: string } | undefined;
+    if (!row) return null;
+    return JSON.parse(row.payload_json) as CompressionProposalRecord;
+  }
+
+  listCompressionProposals(workspaceId: string, branchName?: string): CompressionProposalRecord[] {
+    const rows = (
+      branchName
+        ? this.db
+            .prepare(
+              'SELECT payload_json FROM compression_proposals WHERE workspace_id = ? AND branch_name = ? ORDER BY created_at ASC, id ASC',
+            )
+            .all(workspaceId, branchName)
+        : this.db
+            .prepare(
+              'SELECT payload_json FROM compression_proposals WHERE workspace_id = ? ORDER BY created_at ASC, id ASC',
+            )
+            .all(workspaceId)
+    ) as Array<{ payload_json: string }>;
+    return rows.map((row) => JSON.parse(row.payload_json) as CompressionProposalRecord);
+  }
+
   private createTxHandle(txLabel?: string): StorageTx {
     return {
       getWorkspace: (id) => this.getWorkspace(id),
@@ -422,6 +513,11 @@ export class SqliteWorkspaceStore implements WorkspaceStore {
       listExecutionChunks: (id) => this.listExecutionChunks(id),
       listAuditEvents: (ws) => this.listAuditEvents(ws),
       getIdempotency: (ws, key) => this.getIdempotency(ws, key),
+      getMergeProposal: (id) => this.getMergeProposal(id),
+      listMergeProposals: (ws, state) => this.listMergeProposals(ws, state),
+      listMergeReviews: (id) => this.listMergeReviews(id),
+      getCompressionProposal: (id) => this.getCompressionProposal(id),
+      listCompressionProposals: (ws, branch) => this.listCompressionProposals(ws, branch),
 
       insertWorkspace: (ws) => {
         this.db
@@ -605,6 +701,129 @@ export class SqliteWorkspaceStore implements WorkspaceStore {
             record.resultJson,
             record.createdAt,
           );
+      },
+
+      insertMergeProposal: (proposal) => {
+        this.db
+          .prepare(
+            `INSERT INTO merge_proposals (
+               id, workspace_id, source_branch, target_branch, base_commit_id, source_head, target_head,
+               proposal_digest, state, payload_json, merge_commit_id, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            proposal.id,
+            proposal.workspaceId,
+            proposal.sourceBranch,
+            proposal.targetBranch,
+            proposal.baseCommitId,
+            proposal.sourceHead,
+            proposal.targetHead,
+            proposal.proposalDigest,
+            proposal.state,
+            JSON.stringify(proposal),
+            proposal.mergeCommitId ?? null,
+            proposal.createdAt,
+            proposal.updatedAt,
+          );
+      },
+
+      updateMergeProposal: (proposalId, patch: MergeProposalPatch) => {
+        const current = this.getMergeProposal(proposalId);
+        if (!current) {
+          throw new InvariantViolationError(`Merge proposal ${proposalId} not found for update`);
+        }
+        const next: MergeProposalRecord = {
+          ...current,
+          state: patch.state ?? current.state,
+          proposalDigest: patch.proposalDigest ?? current.proposalDigest,
+          conflicts: patch.conflicts ?? current.conflicts,
+          reviewReasons: patch.reviewReasons ?? current.reviewReasons,
+          requiresReview: patch.requiresReview ?? current.requiresReview,
+          mergeCommitId: patch.mergeCommitId ?? current.mergeCommitId,
+          updatedAt: patch.updatedAt,
+        };
+        this.db
+          .prepare(
+            `UPDATE merge_proposals
+             SET proposal_digest = ?, state = ?, payload_json = ?, merge_commit_id = ?, updated_at = ?
+             WHERE id = ?`,
+          )
+          .run(
+            next.proposalDigest,
+            next.state,
+            JSON.stringify(next),
+            next.mergeCommitId ?? null,
+            next.updatedAt,
+            proposalId,
+          );
+      },
+
+      insertMergeReview: (review) => {
+        this.db
+          .prepare(
+            `INSERT INTO merge_reviews (
+               id, proposal_id, workspace_id, proposal_digest, base_commit_id, source_head, target_head,
+               decision, reviewer_json, comment, created_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            review.id,
+            review.proposalId,
+            review.workspaceId,
+            review.proposalDigest,
+            review.baseCommitId,
+            review.sourceHead,
+            review.targetHead,
+            review.decision,
+            JSON.stringify(review.reviewer),
+            review.comment ?? null,
+            review.createdAt,
+          );
+      },
+
+      insertCompressionProposal: (proposal) => {
+        this.db
+          .prepare(
+            `INSERT INTO compression_proposals (
+               id, workspace_id, branch_name, anchor_commit_id, status, payload_json, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            proposal.id,
+            proposal.workspaceId,
+            proposal.branchName,
+            proposal.anchor.baseCommitId,
+            proposal.status,
+            JSON.stringify(proposal),
+            proposal.createdAt,
+            proposal.updatedAt,
+          );
+      },
+
+      updateCompressionProposal: (
+        proposalId: string,
+        patch: {
+          readonly status: CompressionProposalStatus;
+          readonly validationIssues?: readonly string[];
+          readonly updatedAt: string;
+        },
+      ) => {
+        const current = this.getCompressionProposal(proposalId);
+        if (!current) {
+          throw new InvariantViolationError(`Compression proposal ${proposalId} not found for update`);
+        }
+        const next: CompressionProposalRecord = {
+          ...current,
+          status: patch.status,
+          validationIssues: patch.validationIssues ?? current.validationIssues,
+          updatedAt: patch.updatedAt,
+        };
+        this.db
+          .prepare(
+            `UPDATE compression_proposals SET status = ?, payload_json = ?, updated_at = ? WHERE id = ?`,
+          )
+          .run(next.status, JSON.stringify(next), next.updatedAt, proposalId);
       },
     };
   }

@@ -159,7 +159,7 @@ export interface StorageIntegrityReport {
 }
 
 export interface IntegrityIssue {
-  readonly scope: 'storage' | 'ref' | 'commit' | 'message_chain' | 'execution';
+  readonly scope: 'storage' | 'ref' | 'commit' | 'message_chain' | 'execution' | 'knowledge' | 'compression';
   readonly targetId: string;
   readonly message: string;
 }

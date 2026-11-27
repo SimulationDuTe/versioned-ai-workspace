@@ -6,6 +6,8 @@ import type {
   StoredObject,
   WorkCommitBody,
 } from './types.js';
+import type { KnowledgeManifestBody, KnowledgeRecordBody } from './knowledge.js';
+import type { CompressionManifestBody } from './compression.js';
 import { hashCanonicalObject } from '../hash/sha256.js';
 
 export type ObjectDecoder<T = unknown> = (raw: unknown) => T;
@@ -147,6 +149,54 @@ export function createDefaultSchemaRegistry(): SchemaDecoderRegistry {
   reg.register<Record<string, unknown>>('orphaned_execution_output', 2, (raw) =>
     asRecord(raw, 'orphaned_execution_output:v2'),
   );
+
+  // Gate B1: immutable knowledge revision objects.
+  reg.register<KnowledgeRecordBody>('knowledge_record', 2, (raw) => {
+    const r = asRecord(raw, 'knowledge_record:v2');
+    const sourceRefs = (r['sourceRefs'] as KnowledgeRecordBody['sourceRefs'] | undefined) ?? [];
+    const dependsOn = (r['dependsOn'] as KnowledgeRecordBody['dependsOn'] | undefined) ?? [];
+    return {
+      schemaVersion: 2,
+      identity: r['identity'] as KnowledgeRecordBody['identity'],
+      kind: r['kind'] as KnowledgeRecordBody['kind'],
+      status: r['status'] as KnowledgeRecordBody['status'],
+      critical: r['critical'] as boolean | undefined,
+      statement: r['statement'] as string,
+      tags: r['tags'] as string[] | undefined,
+      branchScope: (r['branchScope'] as KnowledgeRecordBody['branchScope']) ?? 'workspace',
+      sourceTrust: r['sourceTrust'] as KnowledgeRecordBody['sourceTrust'],
+      instructionAuthority: r['instructionAuthority'] as KnowledgeRecordBody['instructionAuthority'],
+      sourceRefs,
+      sourceFreshness: r['sourceFreshness'] as KnowledgeRecordBody['sourceFreshness'] | undefined,
+      recordedAt: r['recordedAt'] as string,
+      validFrom: r['validFrom'] as string | undefined,
+      validUntil: r['validUntil'] as string | undefined,
+      dependsOn,
+      applicability: r['applicability'] as string | undefined,
+      supersedes: r['supersedes'] as string | undefined,
+      proposedBy: r['proposedBy'] as KnowledgeRecordBody['proposedBy'],
+      reviewedBy: r['reviewedBy'] as KnowledgeRecordBody['reviewedBy'],
+      approvalBasis: r['approvalBasis'] as string | undefined,
+      statusReason: r['statusReason'] as string | undefined,
+      lastReverification: r['lastReverification'] as KnowledgeRecordBody['lastReverification'],
+    };
+  });
+
+  reg.register<KnowledgeManifestBody>('knowledge_manifest', 2, (raw) => {
+    const r = asRecord(raw, 'knowledge_manifest:v2');
+    return {
+      schemaVersion: 2,
+      entries: (r['entries'] as KnowledgeManifestBody['entries']) ?? [],
+    };
+  });
+
+  reg.register<CompressionManifestBody>('compression_manifest', 2, (raw) => {
+    const r = asRecord(raw, 'compression_manifest:v2');
+    return {
+      schemaVersion: 2,
+      entries: (r['entries'] as CompressionManifestBody['entries']) ?? [],
+    };
+  });
 
   return reg;
 }

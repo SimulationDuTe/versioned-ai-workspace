@@ -95,6 +95,72 @@ CREATE TABLE IF NOT EXISTS idempotency (
 );
 
 -- ============================================================================
+-- Gate B1: durable merge proposals/reviews and compression proposals
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS merge_proposals (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+  source_branch TEXT NOT NULL,
+  target_branch TEXT NOT NULL,
+  base_commit_id TEXT NOT NULL REFERENCES work_commits(id),
+  source_head TEXT NOT NULL REFERENCES work_commits(id),
+  target_head TEXT NOT NULL REFERENCES work_commits(id),
+  proposal_digest TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (
+    state IN ('draft', 'ready', 'approved', 'changes_requested', 'merged', 'stale', 'closed')
+  ),
+  payload_json TEXT NOT NULL,
+  merge_commit_id TEXT REFERENCES work_commits(id),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_merge_proposals_ws_state ON merge_proposals(workspace_id, state);
+
+CREATE TABLE IF NOT EXISTS merge_reviews (
+  id TEXT PRIMARY KEY,
+  proposal_id TEXT NOT NULL REFERENCES merge_proposals(id),
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+  proposal_digest TEXT NOT NULL,
+  base_commit_id TEXT NOT NULL,
+  source_head TEXT NOT NULL,
+  target_head TEXT NOT NULL,
+  decision TEXT NOT NULL CHECK (decision IN ('approve', 'request_changes')),
+  reviewer_json TEXT NOT NULL,
+  comment TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_merge_reviews_proposal ON merge_reviews(proposal_id, created_at);
+
+CREATE TABLE IF NOT EXISTS compression_proposals (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+  branch_name TEXT NOT NULL,
+  anchor_commit_id TEXT NOT NULL REFERENCES work_commits(id),
+  status TEXT NOT NULL CHECK (status IN ('proposed', 'accepted', 'rejected', 'stale')),
+  payload_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_compression_proposals_ws ON compression_proposals(workspace_id, branch_name, status);
+
+-- ============================================================================
+-- Gate B1 database-level immutability: recorded reviews are append-only
+-- ============================================================================
+
+CREATE TRIGGER IF NOT EXISTS trg_merge_reviews_no_update
+BEFORE UPDATE ON merge_reviews
+BEGIN
+  SELECT RAISE(ABORT, 'IMMUTABLE: merge_reviews cannot be updated');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_merge_reviews_no_delete
+BEFORE DELETE ON merge_reviews
+BEGIN
+  SELECT RAISE(ABORT, 'IMMUTABLE: merge_reviews cannot be deleted');
+END;
+
+-- ============================================================================
 -- Database-level immutability enforcement triggers (ADR-001 / Gate B0)
 -- ============================================================================
 

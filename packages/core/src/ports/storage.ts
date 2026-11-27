@@ -10,6 +10,16 @@ import type {
   WorkCommit,
   WorkspaceRef,
 } from '../domain/types.js';
+import type {
+  MergeConflict,
+  MergeProposalRecord,
+  MergeProposalState,
+  MergeReviewRecord,
+} from '../domain/merge.js';
+import type {
+  CompressionProposalRecord,
+  CompressionProposalStatus,
+} from '../domain/compression.js';
 
 export interface StorageReadOps {
   getWorkspace(workspaceId: string): WorkspaceRef | null;
@@ -24,6 +34,22 @@ export interface StorageReadOps {
   listExecutionChunks(executionId: string): ExecutionChunk[];
   listAuditEvents(workspaceId: string): AuditEvent[];
   getIdempotency(workspaceId: string, key: string): IdempotencyRecord | null;
+  // Gate B1
+  getMergeProposal(proposalId: string): MergeProposalRecord | null;
+  listMergeProposals(workspaceId: string, state?: MergeProposalState): MergeProposalRecord[];
+  listMergeReviews(proposalId: string): MergeReviewRecord[];
+  getCompressionProposal(proposalId: string): CompressionProposalRecord | null;
+  listCompressionProposals(workspaceId: string, branchName?: string): CompressionProposalRecord[];
+}
+
+export interface MergeProposalPatch {
+  readonly state?: MergeProposalState;
+  readonly proposalDigest?: string;
+  readonly conflicts?: readonly MergeConflict[];
+  readonly reviewReasons?: readonly string[];
+  readonly requiresReview?: boolean;
+  readonly mergeCommitId?: string;
+  readonly updatedAt: string;
 }
 
 export interface StorageTx extends StorageReadOps {
@@ -56,6 +82,19 @@ export interface StorageTx extends StorageReadOps {
   insertExecutionChunk(chunk: ExecutionChunk): void;
   insertAuditEvent(event: AuditEvent, eventHash: string): void;
   insertIdempotency(record: IdempotencyRecord): void;
+  // Gate B1
+  insertMergeProposal(proposal: MergeProposalRecord): void;
+  updateMergeProposal(proposalId: string, patch: MergeProposalPatch): void;
+  insertMergeReview(review: MergeReviewRecord): void;
+  insertCompressionProposal(proposal: CompressionProposalRecord): void;
+  updateCompressionProposal(
+    proposalId: string,
+    patch: {
+      readonly status: CompressionProposalStatus;
+      readonly validationIssues?: readonly string[];
+      readonly updatedAt: string;
+    },
+  ): void;
 }
 
 export interface WorkspaceStore extends StorageReadOps {
