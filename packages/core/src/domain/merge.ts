@@ -1,3 +1,4 @@
+import type { KnowledgeRevisionInput } from './knowledge.js';
 import type { PrincipalRef } from './types.js';
 
 export type MergeProposalState =
@@ -19,13 +20,15 @@ export type MergeConflictType =
 
 export type MergeConflictSeverity = 'blocking' | 'review_required';
 
-export type MergeResolutionChoice = 'source' | 'target' | 'both';
+export type MergeResolutionChoice = 'source' | 'target' | 'both' | 'custom';
 
 export interface MergeConflictResolution {
   readonly chosen: MergeResolutionChoice;
   readonly resolvedAt: string;
   readonly resolvedBy: PrincipalRef;
   readonly note?: string;
+  readonly customRevision?: KnowledgeRevisionInput;
+  readonly customRevisionDigest?: string;
 }
 
 export interface MergeConflict {

@@ -21,6 +21,10 @@ const SERVICE_METHODS = [
   'markExecutionInterrupted',
   'commitIntegration',
   'recoverWorkspace',
+  'putSensitivePayload',
+  'getSensitivePayload',
+  'listSensitivePayloads',
+  'eraseSensitivePayload',
   'applyExplicitRevision',
   'proposeKnowledgeChange',
   'markSourceFreshness',
@@ -125,7 +129,7 @@ function packManifest(workspaceName: string): {
 function assertPackageManifest(packageJsonPath: string, workspaceName: string): void {
   const pkg = readJson<Record<string, unknown>>(packageJsonPath);
   expect(pkg['name']).toBe(workspaceName);
-  expect(pkg['version']).toBe('1.0.0');
+  expect(pkg['version']).toBe('1.1.0');
   expect(pkg['private']).not.toBe(true);
   expect(typeof pkg['description']).toBe('string');
   expect(pkg['license']).toBe('MIT');
@@ -148,12 +152,12 @@ function assertPackageManifest(packageJsonPath: string, workspaceName: string): 
   if (workspaceName === '@vaw/core') {
     expect(pkg['dependencies']).toBeUndefined();
   } else {
-    expect(pkg['dependencies']).toEqual({ '@vaw/core': '^1.0.0' });
+    expect(pkg['dependencies']).toEqual({ '@vaw/core': '^1.1.0' });
   }
 
   const manifest = packManifest(workspaceName);
   expect(manifest.name).toBe(workspaceName);
-  expect(manifest.version).toBe('1.0.0');
+  expect(manifest.version).toBe('1.1.0');
   expect(manifest.size).toBeGreaterThan(0);
   expect(manifest.unpackedSize).toBeGreaterThan(0);
   expect(manifest.files.some((entry) => entry.path === 'dist/index.js')).toBe(true);
@@ -177,7 +181,7 @@ function assertPackageManifest(packageJsonPath: string, workspaceName: string): 
 }
 
 describe('Gate E package release readiness', () => {
-  it('publishes v1.0.0 metadata with an allowlisted tarball manifest', () => {
+  it('publishes v1.1.0 metadata with an allowlisted tarball manifest', () => {
     assertPackageManifest(path.join(CORE_DIR, 'package.json'), '@vaw/core');
     assertPackageManifest(path.join(SQLITE_DIR, 'package.json'), '@vaw/sqlite');
   }, 120_000);

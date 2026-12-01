@@ -5,6 +5,22 @@ CREATE TABLE IF NOT EXISTS workspaces (
   created_at TEXT NOT NULL
 );
 
+-- External sensitive payloads are stored outside immutable objects/audit/FTS data.
+-- Only an active row may transition once to erased; the payload bytes are then NULLed.
+CREATE TABLE IF NOT EXISTS sensitive_payloads (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+  content_sha256 TEXT NOT NULL,
+  media_type TEXT NOT NULL,
+  payload_text TEXT,
+  status TEXT NOT NULL CHECK (status IN ('active', 'erased')),
+  created_at TEXT NOT NULL,
+  erased_at TEXT,
+  erasure_reason TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_sensitive_payloads_ws_status
+  ON sensitive_payloads(workspace_id, status);
+
 CREATE TABLE IF NOT EXISTS objects (
   hash TEXT PRIMARY KEY,
   kind TEXT NOT NULL,
@@ -312,5 +328,31 @@ CREATE TRIGGER IF NOT EXISTS trg_executions_no_delete
 BEFORE DELETE ON executions
 BEGIN
   SELECT RAISE(ABORT, 'IMMUTABLE: executions cannot be deleted');
+END;
+
+-- ============================================================================
+-- v1.1: one-way sensitive payload erasure, tombstone rows are never deleted
+-- ============================================================================
+
+CREATE TRIGGER IF NOT EXISTS trg_sensitive_payloads_erasure_only
+BEFORE UPDATE ON sensitive_payloads
+WHEN NOT (
+  OLD.status = 'active'
+  AND NEW.status = 'erased'
+  AND NEW.payload_text IS NULL
+  AND NEW.workspace_id = OLD.workspace_id
+  AND NEW.content_sha256 = OLD.content_sha256
+  AND NEW.media_type = OLD.media_type
+  AND NEW.created_at = OLD.created_at
+  AND NEW.id = OLD.id
+)
+BEGIN
+  SELECT RAISE(ABORT, 'IMMUTABLE: sensitive_payloads only allows one-way active->erased transition');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_sensitive_payloads_no_delete
+BEFORE DELETE ON sensitive_payloads
+BEGIN
+  SELECT RAISE(ABORT, 'IMMUTABLE: sensitive_payloads cannot be deleted');
 END;
 `;

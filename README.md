@@ -49,7 +49,8 @@ store.close();
 - **WorkCommit DAG** with immutable commits, branch refs, CAS `expectedHead`, idempotency keys, and a durable audit ledger.
 - **Turn Checkpoint protocol**: `beginTurn` commits the user message and execution start atomically; `completeTurn` commits the assistant result or records an orphan.
 - **Knowledge governance**: `decision / constraint / fact`, `sourceTrust` vs `instructionAuthority`, review states, explicit revisions, freshness invalidation, and transitive dependency propagation.
-- **Three-way Context Squash Merge**: `prepareMerge` → conflict review/resolution → approval → `executeMerge` with a fixed dual-parent merge commit.
+- **Three-way Context Squash Merge**: `prepareMerge` → conflict review/resolution → approval → `executeMerge` with a fixed dual-parent merge commit; conflicts support source, target, both, or digest-bound custom synthesis.
+- **External sensitive payloads**: opaque `sensitive://` references, human-only one-way erasure, secure-delete and WAL truncation without persisting PII in objects, audit details, idempotency results or FTS5.
 - **Compression with anchors**: propose, apply, or reject a summary while preserving post-anchor tail messages and re-validating state fidelity.
 - **Three-zone Context Compiler**: host prefix, stable workspace prefix, and dynamic context under a token budget; critical constraints are protected from silent eviction.
 - **Version-safe FTS5 search**: `searchAt(ref, query)` only returns revisions visible at that commit.

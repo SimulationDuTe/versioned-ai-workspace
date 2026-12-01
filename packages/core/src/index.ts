@@ -4,6 +4,7 @@ export * from './domain/knowledge.js';
 export * from './domain/knowledge-extraction.js';
 export * from './domain/compression.js';
 export * from './domain/merge.js';
+export * from './domain/privacy.js';
 export * from './domain/context.js';
 export * from './domain/events.js';
 export * from './domain/dag.js';

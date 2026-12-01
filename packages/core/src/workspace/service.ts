@@ -88,6 +88,15 @@ import {
 } from '../domain/knowledge.js';
 import { extractKnowledgeProposals } from '../domain/knowledge-extraction.js';
 import type {
+  EraseSensitivePayloadInput,
+  EraseSensitivePayloadResult,
+  PutSensitivePayloadInput,
+  PutSensitivePayloadResult,
+  SensitivePayloadMetadata,
+  SensitivePayloadRecord,
+  SensitivePayloadStatus,
+} from '../domain/privacy.js';
+import type {
   MergeConflict,
   MergeConflictResolution,
   MergeProposalRecord,
@@ -424,6 +433,7 @@ export interface ResolveMergeConflictInput {
   proposalId: string;
   conflictId: string;
   chosen: MergeResolutionChoice;
+  customRevision?: KnowledgeRevisionInput;
   note?: string;
   idempotencyKey: string;
   author: PrincipalRef;
@@ -1398,6 +1408,163 @@ export class VersionedWorkspaceService {
   }
 
   // -----------------------------------------------------------------------
+  // v1.1 — external sensitive payloads and one-way erasure
+  // -----------------------------------------------------------------------
+
+  putSensitivePayload(input: PutSensitivePayloadInput): PutSensitivePayloadResult {
+    if (typeof input.payloadText !== 'string' || input.payloadText.trim().length === 0) {
+      throw new InvalidStateError('Sensitive payload text must be a non-empty string');
+    }
+    const createdAt = input.createdAt ?? this.clock.nowIso();
+    const mediaType = input.mediaType?.trim() || 'text/plain';
+    const contentSha256 = hashCanonicalObject('sensitive_payload', CURRENT_SCHEMA_VERSION, {
+      payloadText: input.payloadText,
+    }).hash;
+    const requestDigest = hashCanonicalObject('idempotency_request', 1, {
+      op: 'putSensitivePayload',
+      workspaceId: input.workspaceId,
+      contentSha256,
+      mediaType,
+      author: input.author,
+    }).hash;
+
+    return this.runWrite((tx) => {
+      this.requireWorkspace(tx, input.workspaceId);
+      const replayed = this.checkIdempotency<PutSensitivePayloadResult>(
+        tx,
+        input.workspaceId,
+        input.idempotencyKey,
+        requestDigest,
+      );
+      if (replayed) return replayed;
+
+      const id = this.ids.nextId('sp');
+      const record: SensitivePayloadRecord = {
+        id,
+        workspaceId: input.workspaceId,
+        contentSha256,
+        mediaType,
+        payloadText: input.payloadText,
+        status: 'active',
+        createdAt,
+        erasedAt: null,
+        erasureReason: null,
+      };
+      tx.insertSensitivePayload(record);
+      this.recordAudit(tx, {
+        schemaVersion: CURRENT_SCHEMA_VERSION,
+        workspaceId: input.workspaceId,
+        branchName: null,
+        commitId: null,
+        executionId: null,
+        type: 'sensitive_payload_stored',
+        actor: input.author,
+        details: { payloadId: id, contentSha256, mediaType },
+        createdAt,
+      });
+      const result: PutSensitivePayloadResult = {
+        id,
+        workspaceId: input.workspaceId,
+        contentSha256,
+        mediaType,
+        status: 'active',
+        uri: sensitivePayloadUri(id),
+        createdAt,
+      };
+      this.saveIdempotency(tx, input.workspaceId, input.idempotencyKey, requestDigest, result, createdAt);
+      return result;
+    }, 'putSensitivePayload');
+  }
+
+  getSensitivePayload(input: { workspaceId: string; payloadId: string }): SensitivePayloadRecord {
+    this.requireWorkspace(this.store, input.workspaceId);
+    const record = this.store.getSensitivePayload(input.workspaceId, input.payloadId);
+    if (!record) throw new NotFoundError('SensitivePayload', input.payloadId);
+    return record;
+  }
+
+  listSensitivePayloads(input: {
+    workspaceId: string;
+    status?: SensitivePayloadStatus;
+  }): readonly SensitivePayloadMetadata[] {
+    this.requireWorkspace(this.store, input.workspaceId);
+    return this.store
+      .listSensitivePayloads(input.workspaceId, input.status)
+      .map(toSensitivePayloadMetadata);
+  }
+
+  eraseSensitivePayload(input: EraseSensitivePayloadInput): EraseSensitivePayloadResult {
+    if (input.author.kind !== 'human') {
+      throw new AuthorizationError(
+        `Erasing sensitive payload "${input.payloadId}" requires a human principal`,
+      );
+    }
+    if (typeof input.reason !== 'string' || input.reason.trim().length === 0) {
+      throw new InvalidStateError('Sensitive payload erasure requires a non-empty reason');
+    }
+    const createdAt = input.createdAt ?? this.clock.nowIso();
+    const reason = input.reason.trim();
+    const requestDigest = hashCanonicalObject('idempotency_request', 1, {
+      op: 'eraseSensitivePayload',
+      workspaceId: input.workspaceId,
+      payloadId: input.payloadId,
+      reason,
+      author: input.author,
+    }).hash;
+
+    const result = this.runWrite((tx) => {
+      this.requireWorkspace(tx, input.workspaceId);
+      const replayed = this.checkIdempotency<EraseSensitivePayloadResult>(
+        tx,
+        input.workspaceId,
+        input.idempotencyKey,
+        requestDigest,
+      );
+      if (replayed) return replayed;
+
+      const record = tx.getSensitivePayload(input.workspaceId, input.payloadId);
+      if (!record) throw new NotFoundError('SensitivePayload', input.payloadId);
+      if (record.status !== 'active') {
+        throw new InvalidStateError(`Sensitive payload "${input.payloadId}" is already erased`);
+      }
+
+      tx.eraseSensitivePayloadRow(input.workspaceId, input.payloadId, reason, createdAt);
+      this.recordAudit(tx, {
+        schemaVersion: CURRENT_SCHEMA_VERSION,
+        workspaceId: input.workspaceId,
+        branchName: null,
+        commitId: null,
+        executionId: null,
+        type: 'sensitive_payload_erased',
+        actor: input.author,
+        details: { payloadId: input.payloadId, contentSha256: record.contentSha256, reason },
+        createdAt,
+      });
+      const erased: EraseSensitivePayloadResult = {
+        id: input.payloadId,
+        workspaceId: input.workspaceId,
+        contentSha256: record.contentSha256,
+        status: 'erased',
+        erasedAt: createdAt,
+        erasureReason: reason,
+        walTruncated: true,
+      };
+      this.saveIdempotency(
+        tx,
+        input.workspaceId,
+        input.idempotencyKey,
+        requestDigest,
+        erased,
+        createdAt,
+      );
+      return erased;
+    }, 'eraseSensitivePayload');
+
+    this.store.checkpointTruncate();
+    return result;
+  }
+
+  // -----------------------------------------------------------------------
   // Gate B1 — explicit knowledge revisions, freshness, re-verification
   // -----------------------------------------------------------------------
 
@@ -2343,12 +2510,20 @@ export class VersionedWorkspaceService {
 
   resolveMergeConflict(input: ResolveMergeConflictInput): MergeProposalRecord {
     const createdAt = input.createdAt ?? this.clock.nowIso();
+    const customRevisionDigest = input.customRevision
+      ? hashCanonicalObject(
+          'merge_custom_revision',
+          CURRENT_SCHEMA_VERSION,
+          input.customRevision,
+        ).hash
+      : undefined;
     const requestDigest = hashCanonicalObject('idempotency_request', 1, {
       op: 'resolveMergeConflict',
       workspaceId: input.workspaceId,
       proposalId: input.proposalId,
       conflictId: input.conflictId,
       chosen: input.chosen,
+      ...(customRevisionDigest ? { customRevisionDigest } : {}),
       note: input.note,
       author: input.author,
     }).hash;
@@ -2398,6 +2573,79 @@ export class VersionedWorkspaceService {
           `Conflict ${input.conflictId} of type ${conflict.type} must be reviewed, not side-resolved`,
         );
       }
+      if (input.chosen === 'custom') {
+        if (conflict.type !== 'identity_conflict' && conflict.type !== 'slot_conflict') {
+          throw new InvalidStateError(
+            `"custom" is only valid for identity_conflict or slot_conflict resolution`,
+          );
+        }
+        if (!input.customRevision) {
+          throw new InvalidStateError(`"custom" resolution requires a customRevision`);
+        }
+        assertKnowledgeIdentity(input.customRevision.identity);
+        if (
+          input.customRevision.validFrom &&
+          input.customRevision.validUntil &&
+          input.customRevision.validUntil <= input.customRevision.validFrom
+        ) {
+          throw new InvalidStateError(
+            `customRevision has validUntil <= validFrom (${input.customRevision.validFrom} .. ${input.customRevision.validUntil})`,
+          );
+        }
+        if (
+          conflict.type === 'identity_conflict' &&
+          input.customRevision.identity.logicalId !== conflict.logicalId
+        ) {
+          throw new InvalidStateError(
+            `customRevision logicalId "${input.customRevision.identity.logicalId}" must equal "${conflict.logicalId}" for identity_conflict`,
+          );
+        }
+        if (conflict.type === 'slot_conflict') {
+          const sourceState = this.loadKnowledgeState(
+            tx,
+            this.loadVerifiedCommit(tx, proposal.workspaceId, proposal.sourceHead),
+          );
+          const targetState = this.loadKnowledgeState(
+            tx,
+            this.loadVerifiedCommit(tx, proposal.workspaceId, proposal.targetHead),
+          );
+          const left =
+            sourceState.records.get(conflict.logicalId!) ??
+            targetState.records.get(conflict.logicalId!);
+          const right = conflict.otherLogicalId
+            ? sourceState.records.get(conflict.otherLogicalId) ??
+              targetState.records.get(conflict.otherLogicalId)
+            : undefined;
+          const expectedSlotKey = left?.identity.slotKey ?? right?.identity.slotKey;
+          const expectedScopeKey = left?.identity.scopeKey ?? right?.identity.scopeKey;
+          if (
+            !expectedSlotKey ||
+            !expectedScopeKey ||
+            input.customRevision.identity.slotKey !== expectedSlotKey ||
+            input.customRevision.identity.scopeKey !== expectedScopeKey
+          ) {
+            throw new InvalidStateError(
+              `customRevision identity must match slotKey "${expectedSlotKey ?? '<missing>'}" and scopeKey "${expectedScopeKey ?? '<missing>'}"`,
+            );
+          }
+        }
+        assertTrustBoundary(
+          {
+            identity: input.customRevision.identity,
+            status: input.customRevision.status,
+            sourceTrust: input.customRevision.sourceTrust,
+            instructionAuthority: input.customRevision.instructionAuthority,
+          },
+          {
+            author: input.author,
+            authorization: input.customRevision.authorization,
+          },
+        );
+      } else if (input.customRevision) {
+        throw new InvalidStateError(
+          `customRevision is only allowed when chosen === 'custom'`,
+        );
+      }
       if (conflict.type !== 'slot_conflict' && input.chosen === 'both') {
         throw new InvalidStateError(`"both" is only valid for slot_conflict resolution`);
       }
@@ -2407,6 +2655,12 @@ export class VersionedWorkspaceService {
         resolvedAt: createdAt,
         resolvedBy: input.author,
         ...(input.note ? { note: input.note } : {}),
+        ...(input.chosen === 'custom'
+          ? {
+              customRevision: input.customRevision!,
+              customRevisionDigest: customRevisionDigest!,
+            }
+          : {}),
       };
       const conflicts = proposal.conflicts.map((entry) =>
         entry.id === input.conflictId ? { ...entry, resolution } : entry,
@@ -5118,7 +5372,14 @@ export class VersionedWorkspaceService {
         logicalId: conflict.logicalId,
         otherLogicalId: conflict.otherLogicalId,
         flags: conflict.flags ?? [],
-        resolution: conflict.resolution ? { chosen: conflict.resolution.chosen } : null,
+        resolution: conflict.resolution
+          ? {
+              chosen: conflict.resolution.chosen,
+              ...(conflict.resolution.customRevisionDigest
+                ? { customRevisionDigest: conflict.resolution.customRevisionDigest }
+                : {}),
+            }
+          : null,
       })),
       reviewReasons: input.reviewReasons,
       requiresReview: input.requiresReview,
@@ -5178,14 +5439,35 @@ export class VersionedWorkspaceService {
       new Set([...base.records.keys(), ...source.records.keys(), ...target.records.keys()]),
     ).sort();
     const result = new Map<string, KnowledgeRecord>();
-    const droppedIds = new Set<string>();
+    const droppedIds = new Map<string, string>();
     for (const conflict of proposal.conflicts) {
-      if (conflict.type !== 'slot_conflict' || !conflict.resolution) continue;
-      if (conflict.resolution.chosen === 'target' && conflict.logicalId) {
-        droppedIds.add(conflict.logicalId);
+      if (!conflict.resolution) continue;
+      if (conflict.type === 'slot_conflict' && conflict.resolution.chosen === 'target' && conflict.logicalId) {
+        droppedIds.set(
+          conflict.logicalId,
+          'merge_resolution: superseded by an explicitly chosen slot value',
+        );
       }
-      if (conflict.resolution.chosen === 'source' && conflict.otherLogicalId) {
-        droppedIds.add(conflict.otherLogicalId);
+      if (conflict.type === 'slot_conflict' && conflict.resolution.chosen === 'source' && conflict.otherLogicalId) {
+        droppedIds.set(
+          conflict.otherLogicalId,
+          'merge_resolution: superseded by an explicitly chosen slot value',
+        );
+      }
+      if (conflict.resolution.chosen === 'custom' && conflict.resolution.customRevision) {
+        const customId = conflict.resolution.customRevision.identity.logicalId;
+        if (conflict.logicalId && conflict.logicalId !== customId) {
+          droppedIds.set(
+            conflict.logicalId,
+            'merge_resolution: superseded by a custom synthesized slot value',
+          );
+        }
+        if (conflict.otherLogicalId && conflict.otherLogicalId !== customId) {
+          droppedIds.set(
+            conflict.otherLogicalId,
+            'merge_resolution: superseded by a custom synthesized slot value',
+          );
+        }
       }
     }
 
@@ -5240,18 +5522,50 @@ export class VersionedWorkspaceService {
       if (chosen) result.set(logicalId, chosen);
     }
 
-    for (const droppedId of droppedIds) {
+    for (const conflict of proposal.conflicts) {
+      const resolution = conflict.resolution;
+      if (!resolution || resolution.chosen !== 'custom') continue;
+      const customRevision = resolution.customRevision;
+      if (!customRevision) {
+        throw new InvariantViolationError(
+          `Custom merge conflict ${conflict.id} is missing its customRevision`,
+        );
+      }
+      const customId = customRevision.identity.logicalId;
+      if (conflict.type === 'identity_conflict') {
+        if (customId !== conflict.logicalId) {
+          throw new InvariantViolationError(
+            `Custom identity revision "${customId}" does not match conflict logicalId "${conflict.logicalId}"`,
+          );
+        }
+        const built = this.buildKnowledgeRecord(
+          customRevision,
+          target.records.get(conflict.logicalId!) ??
+            source.records.get(conflict.logicalId!) ??
+            base.records.get(conflict.logicalId!),
+          { now, author: resolution.resolvedBy, forceStatus: null },
+        );
+        tx.putObjectIfAbsent(built.object);
+        result.set(customId, built.record);
+      } else if (conflict.type === 'slot_conflict') {
+        const built = this.buildKnowledgeRecord(
+          customRevision,
+          target.records.get(customId) ??
+            source.records.get(customId) ??
+            base.records.get(customId),
+          { now, author: resolution.resolvedBy, forceStatus: null },
+        );
+        tx.putObjectIfAbsent(built.object);
+        result.set(customId, built.record);
+      }
+    }
+
+    for (const [droppedId, reason] of droppedIds) {
       const record = result.get(droppedId);
       if (!record) continue;
       result.set(
         droppedId,
-        this.createStatusAdjustedRevision(
-          tx,
-          record,
-          'deprecated',
-          'merge_resolution: superseded by an explicitly chosen slot value',
-          now,
-        ),
+        this.createStatusAdjustedRevision(tx, record, 'deprecated', reason, now),
       );
     }
 
@@ -5445,6 +5759,15 @@ function buildFtsMatchQuery(query: string): string | null {
 
 function hasHumanAuthorization(record: KnowledgeRecord): boolean {
   return record.reviewedBy?.kind === 'human';
+}
+
+function sensitivePayloadUri(payloadId: string): string {
+  return `sensitive://${payloadId}`;
+}
+
+function toSensitivePayloadMetadata(record: SensitivePayloadRecord): SensitivePayloadMetadata {
+  const { payloadText: _payloadText, ...metadata } = record;
+  return metadata;
 }
 
 /** Any non-user-direct record without explicit human authorization is untrusted. */

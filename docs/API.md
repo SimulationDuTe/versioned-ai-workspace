@@ -1,6 +1,6 @@
 # VAW Public API
 
-This document tracks the public surface exported by `packages/core/src/index.ts` and `packages/sqlite/src/index.ts` for **v1.0.0**.
+This document tracks the public surface exported by `packages/core/src/index.ts` and `packages/sqlite/src/index.ts` for **v1.1.0**.
 
 VAW is an embedded library. It never starts a network service, calls an LLM, opens a UI, or requires MCP. All durable state is accessed through `VersionedWorkspaceService` and a host-supplied `WorkspaceStore` such as `SqliteWorkspaceStore`.
 
@@ -58,6 +58,21 @@ new VersionedWorkspaceService({
 | `markExecutionInterrupted({ workspaceId, executionId, reason, author, createdAt? })` | Transition a running execution to `interrupted` and audit it. |
 | `recoverWorkspace({ workspaceId, author?, recoveredAt? })` | Run storage/DAG/reference integrity checks and mark dangling running executions as interrupted. Returns `RecoveryReport`. |
 
+### Sensitive payloads
+
+External sensitive payloads are stored outside immutable objects, audit details and FTS5 content. The plaintext is only returned by `getSensitivePayload` while the payload is active.
+
+| Method | Purpose |
+|---|---|
+| `putSensitivePayload({ workspaceId, payloadText, mediaType?, idempotencyKey, author, createdAt? })` | Store an external payload and return only `{ id, workspaceId, contentSha256, mediaType, status: 'active', uri, createdAt }`. Neither the result nor the idempotency record contains `payloadText`; audit details contain only `payloadId`, `contentSha256` and `mediaType`. |
+| `eraseSensitivePayload({ workspaceId, payloadId, reason, idempotencyKey, author, createdAt? })` | Human-only, one-way erasure. Requires a non-empty reason and returns `{ id, workspaceId, contentSha256, status: 'erased', erasedAt, erasureReason, walTruncated: true }`. The row is nulled in a single `BEGIN IMMEDIATE` transaction and the store then runs `wal_checkpoint(TRUNCATE)`. |
+
+Knowledge records may reference an external payload without copying PII into `statement`, `objects` or FTS5:
+
+```ts
+sourceRefs: [{ id: `sensitive:${payload.id}`, uri: payload.uri, contentSha256: payload.contentSha256 }]
+```
+
 ### Knowledge
 
 | Method | Purpose |
@@ -74,9 +89,11 @@ new VersionedWorkspaceService({
 |---|---|
 | `prepareMerge({ workspaceId, sourceBranch, targetBranch, expectedSourceHead, expectedTargetHead, idempotencyKey, author, discussionDigest?, createdAt? })` | Analyze a three-way knowledge merge and persist a merge proposal. |
 | `reviewMergeProposal({ workspaceId, proposalId, expectedProposalDigest, decision, reviewer, comment?, idempotencyKey, createdAt? })` | Approve or request changes on a digest-pinned proposal. |
-| `resolveMergeConflict({ workspaceId, proposalId, conflictId, chosen, note?, idempotencyKey, author, createdAt? })` | Record a conflict resolution (`source`, `target`, or `both` where permitted). |
+| `resolveMergeConflict({ workspaceId, proposalId, conflictId, chosen, customRevision?, note?, idempotencyKey, author, createdAt? })` | Record a conflict resolution (`source`, `target`, `both` where permitted, or `custom` with a replacement `KnowledgeRevisionInput`). |
 | `executeMerge({ workspaceId, proposalId, expectedTargetHead, expectedProposalDigest, idempotencyKey, author, createdAt? })` | Create the dual-parent Context Squash Merge commit after review/resolution. |
 | `closeMergeProposal({ workspaceId, proposalId, reason, idempotencyKey, author, createdAt? })` | Close a proposal without merging. |
+
+`chosen: 'custom'` is limited to `identity_conflict` and `slot_conflict`. It requires `customRevision`, validates identity/slot placement, applies the trust boundary immediately, and binds `customRevisionDigest = hash('merge_custom_revision', …)` into both the proposal digest and the resolution request digest. `dependency_conflict`, `trust_violation`, `fact_review_escalation` and `possible_conflict` cannot be custom-resolved.
 
 ### Compression
 
@@ -101,6 +118,8 @@ These methods are structured reads. They do not call an LLM or network.
 | `checkout({ workspaceId, ref })` | Read-only branch/commit view including hydrated messages. |
 | `reconstructHistory({ workspaceId, commitId })` | Reconstruct the commit ancestry and message lineage. |
 | `listKnowledgeAt({ workspaceId, ref, filter? })` | List visible knowledge records, optionally filtered by kind/status/scope/slot/logicalId/critical. |
+| `getSensitivePayload({ workspaceId, payloadId })` | Return the full external payload record. After erasure `status` is `'erased'` and `payloadText` is `null`; missing ids throw `NotFoundError`. |
+| `listSensitivePayloads({ workspaceId, status? })` | List external payload metadata only. `payloadText` is never included. |
 | `getKnowledgeRecord({ workspaceId, ref, logicalId })` | Read one visible record or `null`. |
 | `diff({ from, to })` | Compare two refs in the same workspace. |
 | `getDependencyImpact({ workspaceId, ref, logicalId })` | Return direct/transitive dependency impact with depth. |
@@ -278,9 +297,11 @@ Reliability defaults:
 - `PRAGMA journal_mode = WAL` for file databases;
 - `PRAGMA synchronous = FULL`;
 - `PRAGMA foreign_keys = ON`;
+- `PRAGMA secure_delete = ON` on every connection, so erased sensitive cells are physically cleared;
 - every write transaction uses `BEGIN IMMEDIATE`;
-- immutable database triggers protect audit/version rows;
-- `getRuntimePragmas()` exposes the active pragma snapshot;
-- `checkStorageIntegrity()` runs storage and foreign-key checks.
+- immutable database triggers protect audit/version rows and enforce one-way `sensitive_payloads` erasure/tombstones;
+- `getRuntimePragmas()` exposes the active pragma snapshot, including `secureDelete`;
+- `checkStorageIntegrity()` runs storage and foreign-key checks;
+- `checkpointTruncate()` runs `PRAGMA wal_checkpoint(TRUNCATE)` for file databases and is a no-op on `:memory:`.
 
 The adapter requires Node.js `>=24.0.0 <25.0.0` and the built-in `node:sqlite` module. It has no third-party runtime dependency and depends only on `@vaw/core`.

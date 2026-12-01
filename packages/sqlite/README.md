@@ -21,8 +21,10 @@ store.close();
 - `journal_mode = WAL`
 - `synchronous = FULL`
 - `foreign_keys = ON`
+- `secure_delete = ON`
 - write transactions use `BEGIN IMMEDIATE`
 - immutable audit and version objects are protected by database triggers
+- `sensitive_payloads` permits only one-way `active -> erased` updates and forbids tombstone deletion
 - busy retry defaults: `busyTimeoutMs = 5000`, `maxBusyRetries = 5`
 
 ## Options
@@ -35,6 +37,6 @@ new SqliteWorkspaceStore({
 });
 ```
 
-`onFaultPoint` is a test-only hook and must not be set in production. Use `getRuntimePragmas()` to inspect active SQLite settings and `checkStorageIntegrity()` for startup/storage diagnostics.
+`onFaultPoint` is a test-only hook and must not be set in production. Use `getRuntimePragmas()` to inspect active SQLite settings, `checkStorageIntegrity()` for startup/storage diagnostics, and `checkpointTruncate()` to truncate the WAL after sensitive payload erasure.
 
 Requires Node.js `>=24.0.0 <25.0.0`. MIT licensed.

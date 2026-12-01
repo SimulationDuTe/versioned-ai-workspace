@@ -18,6 +18,8 @@ import {
   type MergeProposalState,
   type MergeReviewRecord,
   type MessageEvent,
+  type SensitivePayloadRecord,
+  type SensitivePayloadStatus,
   type StorageIntegrityReport,
   type StorageTx,
   type StoredObject,
@@ -52,6 +54,7 @@ export interface SqlitePragmaSnapshot {
   readonly journalMode: string;
   readonly synchronous: number;
   readonly busyTimeout: number;
+  readonly secureDelete: number;
 }
 
 function isBusySqliteError(err: unknown): boolean {
@@ -74,12 +77,14 @@ function sleepSync(ms: number): void {
 
 export class SqliteWorkspaceStore implements WorkspaceStore {
   private readonly db: DatabaseSync;
+  private readonly dbPath: string;
   private readonly maxBusyRetries: number;
   private onFaultPoint?: (point: FaultPoint, txLabel?: string) => void;
   private closed = false;
 
   constructor(opts: SqliteStoreOptions) {
     this.db = new DatabaseSync(opts.dbPath);
+    this.dbPath = opts.dbPath;
     this.maxBusyRetries = opts.maxBusyRetries ?? 5;
     this.onFaultPoint = opts.onFaultPoint;
 
@@ -90,6 +95,7 @@ export class SqliteWorkspaceStore implements WorkspaceStore {
       this.db.exec('PRAGMA journal_mode = WAL;');
     }
     this.db.exec('PRAGMA synchronous = FULL;');
+    this.db.exec('PRAGMA secure_delete = ON;');
     this.db.exec(GATE_B0_SCHEMA_SQL);
   }
 
@@ -103,11 +109,13 @@ export class SqliteWorkspaceStore implements WorkspaceStore {
     const jm = this.db.prepare('PRAGMA journal_mode').get() as { journal_mode: string };
     const sy = this.db.prepare('PRAGMA synchronous').get() as { synchronous: number };
     const bt = this.db.prepare('PRAGMA busy_timeout').get() as { timeout?: number; busy_timeout?: number };
+    const sd = this.db.prepare('PRAGMA secure_delete').get() as { secure_delete: number };
     return {
       foreignKeys: fk.foreign_keys,
       journalMode: jm.journal_mode,
       synchronous: sy.synchronous,
       busyTimeout: bt.timeout ?? bt.busy_timeout ?? 0,
+      secureDelete: sd.secure_delete,
     };
   }
 
@@ -586,6 +594,65 @@ export class SqliteWorkspaceStore implements WorkspaceStore {
     }));
   }
 
+  getSensitivePayload(workspaceId: string, payloadId: string): SensitivePayloadRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT id, workspace_id, content_sha256, media_type, payload_text, status,
+                created_at, erased_at, erasure_reason
+         FROM sensitive_payloads WHERE workspace_id = ? AND id = ?`,
+      )
+      .get(workspaceId, payloadId) as
+      | {
+          id: string;
+          workspace_id: string;
+          content_sha256: string;
+          media_type: string;
+          payload_text: string | null;
+          status: SensitivePayloadStatus;
+          created_at: string;
+          erased_at: string | null;
+          erasure_reason: string | null;
+        }
+      | undefined;
+    return row ? this.mapSensitivePayload(row) : null;
+  }
+
+  listSensitivePayloads(
+    workspaceId: string,
+    status?: SensitivePayloadStatus,
+  ): SensitivePayloadRecord[] {
+    const rows = (
+      status
+        ? this.db
+            .prepare(
+              `SELECT id, workspace_id, content_sha256, media_type, payload_text, status,
+                      created_at, erased_at, erasure_reason
+               FROM sensitive_payloads WHERE workspace_id = ? AND status = ?
+               ORDER BY created_at ASC, id ASC`,
+            )
+            .all(workspaceId, status)
+        : this.db
+            .prepare(
+              `SELECT id, workspace_id, content_sha256, media_type, payload_text, status,
+                      created_at, erased_at, erasure_reason
+               FROM sensitive_payloads WHERE workspace_id = ?
+               ORDER BY created_at ASC, id ASC`,
+            )
+            .all(workspaceId)
+    ) as Array<{
+      id: string;
+      workspace_id: string;
+      content_sha256: string;
+      media_type: string;
+      payload_text: string | null;
+      status: SensitivePayloadStatus;
+      created_at: string;
+      erased_at: string | null;
+      erasure_reason: string | null;
+    }>;
+    return rows.map((row) => this.mapSensitivePayload(row));
+  }
+
   rebuildSearchIndex(): number {
     return this.runInWriteTransaction(() => {
       this.db.exec('DELETE FROM knowledge_revision_fts;');
@@ -599,6 +666,11 @@ export class SqliteWorkspaceStore implements WorkspaceStore {
       }
       return count;
     }, 'rebuildSearchIndex');
+  }
+
+  checkpointTruncate(): void {
+    if (this.dbPath === ':memory:') return;
+    this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
   }
 
   private indexKnowledgeRevision(revisionId: string, payloadJson: string): boolean {
@@ -654,6 +726,8 @@ export class SqliteWorkspaceStore implements WorkspaceStore {
       searchKnowledgeRevisions: (input) => this.searchKnowledgeRevisions(input),
       getInputReceipt: (ws, id) => this.getInputReceipt(ws, id),
       listInputReceipts: (ws, filter) => this.listInputReceipts(ws, filter),
+      getSensitivePayload: (ws, id) => this.getSensitivePayload(ws, id),
+      listSensitivePayloads: (ws, status) => this.listSensitivePayloads(ws, status),
 
       insertWorkspace: (ws) => {
         this.db
@@ -868,6 +942,42 @@ export class SqliteWorkspaceStore implements WorkspaceStore {
           );
       },
 
+      insertSensitivePayload: (record) => {
+        this.db
+          .prepare(
+            `INSERT INTO sensitive_payloads (
+               id, workspace_id, content_sha256, media_type, payload_text, status,
+               created_at, erased_at, erasure_reason
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            record.id,
+            record.workspaceId,
+            record.contentSha256,
+            record.mediaType,
+            record.payloadText,
+            record.status,
+            record.createdAt,
+            record.erasedAt,
+            record.erasureReason,
+          );
+      },
+
+      eraseSensitivePayloadRow: (workspaceId, payloadId, reason, erasedAt) => {
+        const result = this.db
+          .prepare(
+            `UPDATE sensitive_payloads
+             SET status = 'erased', payload_text = NULL, erased_at = ?, erasure_reason = ?
+             WHERE workspace_id = ? AND id = ? AND status = 'active'`,
+          )
+          .run(erasedAt, reason, workspaceId, payloadId);
+        if (Number(result.changes) !== 1) {
+          throw new InvariantViolationError(
+            `Sensitive payload ${payloadId} is missing or no longer active`,
+          );
+        }
+      },
+
       insertMergeProposal: (proposal) => {
         this.db
           .prepare(
@@ -997,6 +1107,30 @@ export class SqliteWorkspaceStore implements WorkspaceStore {
     if (this.onFaultPoint) {
       this.onFaultPoint(point, txLabel);
     }
+  }
+
+  private mapSensitivePayload(row: {
+    id: string;
+    workspace_id: string;
+    content_sha256: string;
+    media_type: string;
+    payload_text: string | null;
+    status: SensitivePayloadStatus;
+    created_at: string;
+    erased_at: string | null;
+    erasure_reason: string | null;
+  }): SensitivePayloadRecord {
+    return {
+      id: row.id,
+      workspaceId: row.workspace_id,
+      contentSha256: row.content_sha256,
+      mediaType: row.media_type,
+      payloadText: row.payload_text,
+      status: row.status,
+      createdAt: row.created_at,
+      erasedAt: row.erased_at,
+      erasureReason: row.erasure_reason,
+    };
   }
 
   private mapExecution(row: {

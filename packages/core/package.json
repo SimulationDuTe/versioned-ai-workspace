@@ -1,6 +1,6 @@
 {
   "name": "@vaw/core",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Embeddable versioned AI context library: WorkCommit DAG, knowledge governance, context compiler and immutable receipts with zero runtime dependencies.",
   "license": "MIT",
   "keywords": [

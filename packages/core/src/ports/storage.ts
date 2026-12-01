@@ -26,6 +26,10 @@ import type {
   KnowledgeSearchHit,
 } from '../domain/context.js';
 import type { KnowledgeKind, KnowledgeStatus } from '../domain/knowledge.js';
+import type {
+  SensitivePayloadRecord,
+  SensitivePayloadStatus,
+} from '../domain/privacy.js';
 
 export interface KnowledgeRevisionSearchInput {
   readonly matchQuery: string;
@@ -58,6 +62,12 @@ export interface StorageReadOps {
   searchKnowledgeRevisions(input: KnowledgeRevisionSearchInput): readonly KnowledgeSearchHit[];
   getInputReceipt(workspaceId: string, receiptId: string): InputReceipt | null;
   listInputReceipts(workspaceId: string, filter?: InputReceiptFilter): InputReceipt[];
+  // v1.1 — external sensitive payloads
+  getSensitivePayload(workspaceId: string, payloadId: string): SensitivePayloadRecord | null;
+  listSensitivePayloads(
+    workspaceId: string,
+    status?: SensitivePayloadStatus,
+  ): SensitivePayloadRecord[];
 }
 
 export interface MergeProposalPatch {
@@ -115,6 +125,14 @@ export interface StorageTx extends StorageReadOps {
   ): void;
   // Gate B2
   insertInputReceipt(receipt: InputReceipt): void;
+  // v1.1
+  insertSensitivePayload(record: SensitivePayloadRecord): void;
+  eraseSensitivePayloadRow(
+    workspaceId: string,
+    payloadId: string,
+    reason: string,
+    erasedAt: string,
+  ): void;
 }
 
 export interface WorkspaceStore extends StorageReadOps {
@@ -124,5 +142,7 @@ export interface WorkspaceStore extends StorageReadOps {
   checkStorageIntegrity(): StorageIntegrityReport;
   /** Rebuild the derived FTS index from authoritative immutable objects. */
   rebuildSearchIndex(): number;
+  /** Physically truncate the write-ahead log after sensitive erasure; no-op for in-memory stores. */
+  checkpointTruncate(): void;
   close(): void;
 }

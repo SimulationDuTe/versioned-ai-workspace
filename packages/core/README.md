@@ -23,4 +23,6 @@ store.close();
 
 Use `docs/API.md` in the repository for the complete Command, Query, Event, strategy-port, error, and SQLite reference. VAW is a library, not an agent runtime, service, UI, MCP server, or model SDK.
 
+v1.1 adds external `sensitive://` payload references with human-only one-way erasure, plus digest-bound `chosen: 'custom'` synthesis for identity and slot merge conflicts. Plaintext is never written to objects, audit details, idempotency results or FTS5.
+
 MIT licensed.
