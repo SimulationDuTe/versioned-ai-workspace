@@ -11,9 +11,10 @@
   ],
   "scripts": {
     "build": "tsc -b",
-    "typecheck": "tsc -b --noEmit && tsc -p examples/minimal-agent/tsconfig.json --noEmit",
+    "typecheck": "tsc -b --noEmit && tsc -p examples/minimal-agent/tsconfig.json --noEmit && tsc -p benchmarks/gate-d/tsconfig.json --noEmit",
     "test": "vitest run",
-    "example:minimal": "npm run build && node --experimental-strip-types examples/minimal-agent/src/index.ts"
+    "example:minimal": "npm run build && node --experimental-strip-types examples/minimal-agent/src/index.ts",
+    "benchmark:gate-d": "npm run build && node --experimental-strip-types benchmarks/gate-d/src/run.ts"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
