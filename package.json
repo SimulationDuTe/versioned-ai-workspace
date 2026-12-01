@@ -11,8 +11,9 @@
   ],
   "scripts": {
     "build": "tsc -b",
-    "typecheck": "tsc -b --noEmit",
-    "test": "vitest run"
+    "typecheck": "tsc -b --noEmit && tsc -p examples/minimal-agent/tsconfig.json --noEmit",
+    "test": "vitest run",
+    "example:minimal": "npm run build && node --experimental-strip-types examples/minimal-agent/src/index.ts"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

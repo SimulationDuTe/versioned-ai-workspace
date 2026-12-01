@@ -1,4 +1,6 @@
-import type { KnowledgeRecord } from '../domain/knowledge.js';
+import type { KnowledgeRecord, KnowledgeRevisionInput } from '../domain/knowledge.js';
+import type { CompiledContext, HostCoverage } from '../domain/context.js';
+import type { HydratedMessage } from '../domain/types.js';
 
 export interface PossibleConflictCandidate {
   readonly logicalId: string;
@@ -75,3 +77,31 @@ export interface ContextCompressor {
     readonly modelAndPromptHash: string;
   };
 }
+
+export interface KnowledgeExtractorInput {
+  readonly workspaceId: string;
+  readonly commitId: string;
+  readonly messages: readonly HydratedMessage[];
+  readonly existingRecords: readonly KnowledgeRecord[];
+}
+
+/**
+ * Optional host-supplied extractor. Its output is always re-validated by Core and
+ * may never silently promote untrusted sources to accepted / governed_rule.
+ */
+export interface KnowledgeExtractor {
+  extract(input: KnowledgeExtractorInput): readonly KnowledgeRevisionInput[];
+}
+
+/**
+ * Pure provider boundary contract. VAW Core never calls any network by itself;
+ * hosts may use this shape to connect a real model or an offline deterministic stub.
+ */
+export interface ProviderAdapter {
+  readonly name: string;
+  readonly hostCoverage: HostCoverage;
+  countTokens?(text: string): number;
+  formatContext(compiled: CompiledContext): unknown;
+  complete?(formatted: unknown): unknown | Promise<unknown>;
+}
+

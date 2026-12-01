@@ -53,6 +53,16 @@ import type {
 } from '../domain/context.js';
 import type { DagReader } from '../domain/dag.js';
 import { computeLowestCommonAncestor, isAncestorOrSelf } from '../domain/dag.js';
+import type {
+  BranchHeadUpdatedEvent,
+  DependencyInvalidationChangedEvent,
+  DependencyStatusChange,
+  KnowledgeRevisionCommittedEvent,
+  MergeCompletedEvent,
+  MergeProposalCreatedEvent,
+  WorkspaceEvent,
+  WorkspaceEventListener,
+} from '../domain/events.js';
 import {
   collectTransitiveUpstream,
   computeDependencyImpact,
@@ -76,6 +86,7 @@ import {
   isTerminalStatus,
   recordsEquivalent,
 } from '../domain/knowledge.js';
+import { extractKnowledgeProposals } from '../domain/knowledge-extraction.js';
 import type {
   MergeConflict,
   MergeConflictResolution,
@@ -87,6 +98,9 @@ import type {
 import type {
   ContextSelectionCandidate,
   ContextSelectionPolicy,
+  ContextCompressor,
+  KnowledgeExtractor,
+  ProviderAdapter,
   SemanticMatcher,
 } from '../ports/strategies.js';
 
@@ -120,6 +134,33 @@ import {
 import { hashCanonicalObject } from '../hash/sha256.js';
 import type { StorageReadOps, StorageTx, WorkspaceStore } from '../ports/storage.js';
 
+export interface RevertCommitInput {
+  workspaceId: string;
+  branch: string;
+  targetCommitId: string;
+  expectedHead: string;
+  idempotencyKey: string;
+  author: PrincipalRef;
+  reason?: string;
+  createdAt?: string;
+}
+
+export interface RevertCommitResult {
+  commit: WorkCommit;
+  branch: BranchRef;
+  knowledgeRoot: string;
+  records: KnowledgeRecord[];
+  revertedToCommitId: string;
+  primaryParentCommitId: string;
+  changedLogicalIds: string[];
+}
+
+export type ListAuditEventsFilter = {
+  commitId?: string;
+  branchName?: string;
+  type?: string;
+};
+
 export interface WorkspaceServiceOptions {
   store: WorkspaceStore;
   clock?: ClockPort;
@@ -131,8 +172,16 @@ export interface WorkspaceServiceOptions {
   tokenCounter?: (text: string) => number;
   /** Optional host selection policy for dynamic knowledge/evidence (Gate B2). */
   contextSelectionPolicy?: ContextSelectionPolicy;
+  /** Optional host-supplied compressor port (Gate C composition). */
+  contextCompressor?: ContextCompressor;
   /** Default recent-message limit for dynamic context (Gate B2). */
   defaultContextMessageLimit?: number;
+  /** Optional knowledge extraction port (Gate C). Never required by Core. */
+  knowledgeExtractor?: KnowledgeExtractor;
+  /** Optional provider adapter contract; Core never invokes network I/O itself. */
+  providerAdapter?: ProviderAdapter;
+  /** Optional hook invoked when a subscriber throws; the error never escapes the command. */
+  onSubscriberError?: (error: unknown, event: WorkspaceEvent) => void;
 }
 
 export interface InitWorkspaceInput {
@@ -413,7 +462,8 @@ export interface ProposeCompressionInput {
   idempotencyKey: string;
   author: PrincipalRef;
   anchor: CompressionAnchor;
-  proposal: CompressionProposalInput;
+  /** Optional explicit proposal; when omitted, the injected ContextCompressor is used. */
+  proposal?: CompressionProposalInput;
   createdAt?: string;
 }
 
@@ -481,7 +531,14 @@ export class VersionedWorkspaceService {
   private readonly semanticMatcher?: SemanticMatcher;
   private readonly tokenCounter: (text: string) => number;
   private readonly contextSelectionPolicy?: ContextSelectionPolicy;
+  private readonly contextCompressor?: ContextCompressor;
   private readonly defaultContextMessageLimit: number;
+  private readonly knowledgeExtractor?: KnowledgeExtractor;
+  private readonly onSubscriberError?: (error: unknown, event: WorkspaceEvent) => void;
+  private readonly listeners = new Set<WorkspaceEventListener>();
+  private pendingEvents: WorkspaceEvent[] = [];
+  private writeDepth = 0;
+  private eventSequence = 0;
 
   constructor(opts: WorkspaceServiceOptions) {
     this.store = opts.store;
@@ -489,9 +546,17 @@ export class VersionedWorkspaceService {
     this.ids = opts.ids ?? new CounterIdGenerator();
     this.registry = opts.schemaRegistry ?? createDefaultSchemaRegistry();
     this.semanticMatcher = opts.semanticMatcher;
-    this.tokenCounter = opts.tokenCounter ?? defaultTokenCount;
+    this.tokenCounter =
+      opts.tokenCounter ??
+      (opts.providerAdapter?.countTokens
+        ? (text: string) => opts.providerAdapter!.countTokens!(text)
+        : undefined) ??
+      defaultTokenCount;
     this.contextSelectionPolicy = opts.contextSelectionPolicy;
+    this.contextCompressor = opts.contextCompressor;
     this.defaultContextMessageLimit = Math.max(0, opts.defaultContextMessageLimit ?? 8);
+    this.knowledgeExtractor = opts.knowledgeExtractor;
+    this.onSubscriberError = opts.onSubscriberError;
   }
 
   initWorkspace(input: InitWorkspaceInput): InitWorkspaceResult {
@@ -500,7 +565,7 @@ export class VersionedWorkspaceService {
     const defaultBranch = input.defaultBranch ?? 'main';
     const sessionId = this.ids.nextId('sess');
 
-    return this.store.runInWriteTransaction((tx) => {
+    return this.runWrite((tx) => {
       if (tx.getWorkspace(workspaceId)) {
         throw new InvalidStateError(`Workspace already exists: ${workspaceId}`);
       }
@@ -558,13 +623,14 @@ export class VersionedWorkspaceService {
         createdAt,
       });
 
+      this.queueHeadUpdated(workspaceId, defaultBranch, null, rootCommit);
       return { workspace, branch, rootCommit };
     }, 'initWorkspace');
   }
 
   forkBranch(input: ForkBranchInput): BranchRef {
     const createdAt = input.createdAt ?? this.clock.nowIso();
-    return this.store.runInWriteTransaction((tx) => {
+    return this.runWrite((tx) => {
       this.requireWorkspace(tx, input.workspaceId);
       const fromCommit = this.loadVerifiedCommit(tx, input.workspaceId, input.fromCommitId);
       if (tx.getRef(input.workspaceId, input.branchName)) {
@@ -660,7 +726,7 @@ export class VersionedWorkspaceService {
       explicitRevisions: input.explicitRevisions,
     }).hash;
 
-    return this.store.runInWriteTransaction((tx) => {
+    return this.runWrite((tx) => {
       const replayed = this.checkIdempotency<BeginTurnResult>(
         tx,
         input.workspaceId,
@@ -679,6 +745,9 @@ export class VersionedWorkspaceService {
       const prevCommit = this.loadVerifiedCommit(tx, input.workspaceId, branch.headCommitId);
 
       let turnKnowledgeRoot = prevCommit.knowledgeRoot;
+      let explicitBefore: ReadonlyMap<string, KnowledgeRecord> | null = null;
+      let explicitAfter: ReadonlyMap<string, KnowledgeRecord> | null = null;
+      let explicitRecords: KnowledgeRecord[] = [];
       if (input.explicitRevisions && input.explicitRevisions.length > 0) {
         const baseState = this.loadKnowledgeState(tx, prevCommit);
         const applied = this.applyKnowledgeRevisions(tx, baseState, input.explicitRevisions, {
@@ -688,6 +757,11 @@ export class VersionedWorkspaceService {
           modeLabel: 'turn_open_explicit_revision',
         });
         turnKnowledgeRoot = applied.root;
+        explicitBefore = baseState.records;
+        explicitAfter = applied.records;
+        explicitRecords = this.toSortedRecords(applied.records).filter((record) =>
+          applied.touchedLogicalIds.includes(record.identity.logicalId),
+        );
       }
 
       // Persist immutable user message content & event
@@ -786,6 +860,19 @@ export class VersionedWorkspaceService {
       };
       const result: BeginTurnResult = { commit, message, execution, branch: updatedBranch };
       this.saveIdempotency(tx, input.workspaceId, input.idempotencyKey, requestDigest, result, createdAt);
+      this.queueHeadUpdated(input.workspaceId, input.branch, prevCommit.id, commit);
+      if (explicitRecords.length > 0) {
+        this.queueKnowledgeCommitted(input.workspaceId, input.branch, commit, explicitRecords);
+        if (explicitBefore && explicitAfter) {
+          this.queueDependencyChanged(
+            input.workspaceId,
+            input.branch,
+            commit,
+            explicitBefore,
+            explicitAfter,
+          );
+        }
+      }
       return result;
     }, 'beginTurn');
   }
@@ -796,7 +883,7 @@ export class VersionedWorkspaceService {
    */
   appendExecutionChunk(input: AppendChunkInput): ExecutionChunk {
     const createdAt = input.createdAt ?? this.clock.nowIso();
-    return this.store.runInWriteTransaction((tx) => {
+    return this.runWrite((tx) => {
       const exec = tx.getExecution(input.executionId);
       if (!exec || exec.workspaceId !== input.workspaceId) {
         throw new NotFoundError('Execution', input.executionId);
@@ -837,7 +924,7 @@ export class VersionedWorkspaceService {
       author: input.author,
     }).hash;
 
-    return this.store.runInWriteTransaction((tx) => {
+    return this.runWrite((tx) => {
       const replayed = this.checkIdempotency<CompleteTurnResult>(
         tx,
         input.workspaceId,
@@ -1012,6 +1099,7 @@ export class VersionedWorkspaceService {
         branch: updatedBranch,
       };
       this.saveIdempotency(tx, input.workspaceId, input.idempotencyKey, requestDigest, result, createdAt);
+      this.queueHeadUpdated(input.workspaceId, exec.branchName, startCommit.id, commit);
       return result;
     }, 'completeTurn');
   }
@@ -1024,7 +1112,7 @@ export class VersionedWorkspaceService {
     createdAt?: string;
   }): Execution {
     const createdAt = input.createdAt ?? this.clock.nowIso();
-    return this.store.runInWriteTransaction((tx) => {
+    return this.runWrite((tx) => {
       const exec = tx.getExecution(input.executionId);
       if (!exec || exec.workspaceId !== input.workspaceId) {
         throw new NotFoundError('Execution', input.executionId);
@@ -1079,7 +1167,7 @@ export class VersionedWorkspaceService {
       mergeProposalId: input.mergeProposalId,
     }).hash;
 
-    return this.store.runInWriteTransaction((tx) => {
+    return this.runWrite((tx) => {
       const replayed = this.checkIdempotency<CommitIntegrationResult>(
         tx,
         input.workspaceId,
@@ -1155,6 +1243,7 @@ export class VersionedWorkspaceService {
       };
       const result: CommitIntegrationResult = { commit, branch: updatedBranch };
       this.saveIdempotency(tx, input.workspaceId, input.idempotencyKey, requestDigest, result, createdAt);
+      this.queueHeadUpdated(input.workspaceId, input.branch, prevCommit.id, commit);
       return result;
     }, 'commitIntegration');
   }
@@ -1185,7 +1274,7 @@ export class VersionedWorkspaceService {
     }
 
     // Step 1: Mark dangling running executions as interrupted atomically
-    const interruptedExecutionIds = this.store.runInWriteTransaction((tx) => {
+    const interruptedExecutionIds = this.runWrite((tx) => {
       this.requireWorkspace(tx, input.workspaceId);
       const running = tx.listExecutions(input.workspaceId, 'running');
       const ids: string[] = [];
@@ -1327,7 +1416,7 @@ export class VersionedWorkspaceService {
       reason: input.reason,
     }).hash;
 
-    return this.store.runInWriteTransaction((tx) => {
+    return this.runWrite((tx) => {
       const replayed = this.checkIdempotency<KnowledgeMutationResult>(
         tx,
         input.workspaceId,
@@ -1413,6 +1502,20 @@ export class VersionedWorkspaceService {
         records: this.toSortedRecords(applied.records),
       };
       this.saveIdempotency(tx, input.workspaceId, input.idempotencyKey, requestDigest, result, createdAt);
+      this.queueHeadUpdated(input.workspaceId, input.branch, prevCommit.id, commit);
+      this.queueKnowledgeCommitted(
+        input.workspaceId,
+        input.branch,
+        commit,
+        result.records.filter((record) => applied.touchedLogicalIds.includes(record.identity.logicalId)),
+      );
+      this.queueDependencyChanged(
+        input.workspaceId,
+        input.branch,
+        commit,
+        baseState.records,
+        applied.records,
+      );
       return result;
     }, 'applyExplicitRevision');
   }
@@ -1432,7 +1535,7 @@ export class VersionedWorkspaceService {
       reason: input.reason,
     }).hash;
 
-    return this.store.runInWriteTransaction((tx) => {
+    return this.runWrite((tx) => {
       const replayed = this.checkIdempotency<KnowledgeMutationResult>(
         tx,
         input.workspaceId,
@@ -1523,6 +1626,20 @@ export class VersionedWorkspaceService {
         records: this.toSortedRecords(applied.records),
       };
       this.saveIdempotency(tx, input.workspaceId, input.idempotencyKey, requestDigest, result, createdAt);
+      this.queueHeadUpdated(input.workspaceId, input.branch, prevCommit.id, commit);
+      this.queueKnowledgeCommitted(
+        input.workspaceId,
+        input.branch,
+        commit,
+        result.records.filter((record) => applied.touchedLogicalIds.includes(record.identity.logicalId)),
+      );
+      this.queueDependencyChanged(
+        input.workspaceId,
+        input.branch,
+        commit,
+        baseState.records,
+        applied.records,
+      );
       return result;
     }, 'proposeKnowledgeChange');
   }
@@ -1540,7 +1657,7 @@ export class VersionedWorkspaceService {
       author: input.author,
     }).hash;
 
-    return this.store.runInWriteTransaction((tx) => {
+    return this.runWrite((tx) => {
       const replayed = this.checkIdempotency<KnowledgeMutationResult>(
         tx,
         input.workspaceId,
@@ -1632,6 +1749,20 @@ export class VersionedWorkspaceService {
         records: this.toSortedRecords(state.records),
       };
       this.saveIdempotency(tx, input.workspaceId, input.idempotencyKey, requestDigest, result, createdAt);
+      this.queueHeadUpdated(input.workspaceId, input.branch, prevCommit.id, commit);
+      this.queueKnowledgeCommitted(
+        input.workspaceId,
+        input.branch,
+        commit,
+        result.records.filter((record) => record.identity.logicalId === input.logicalId),
+      );
+      this.queueDependencyChanged(
+        input.workspaceId,
+        input.branch,
+        commit,
+        baseState.records,
+        state.records,
+      );
       return result;
     }, 'markSourceFreshness');
   }
@@ -1653,7 +1784,7 @@ export class VersionedWorkspaceService {
       author: input.author,
     }).hash;
 
-    return this.store.runInWriteTransaction((tx) => {
+    return this.runWrite((tx) => {
       const replayed = this.checkIdempotency<KnowledgeMutationResult>(
         tx,
         input.workspaceId,
@@ -1824,6 +1955,20 @@ export class VersionedWorkspaceService {
         records: this.toSortedRecords(state.records),
       };
       this.saveIdempotency(tx, input.workspaceId, input.idempotencyKey, requestDigest, result, createdAt);
+      this.queueHeadUpdated(input.workspaceId, input.branch, prevCommit.id, commit);
+      this.queueKnowledgeCommitted(
+        input.workspaceId,
+        input.branch,
+        commit,
+        result.records.filter((record) => record.identity.logicalId === input.logicalId),
+      );
+      this.queueDependencyChanged(
+        input.workspaceId,
+        input.branch,
+        commit,
+        baseState.records,
+        state.records,
+      );
       return result;
     }, 'reverifyRecord');
   }
@@ -1947,7 +2092,7 @@ export class VersionedWorkspaceService {
       author: input.author,
     }).hash;
 
-    return this.store.runInWriteTransaction((tx) => {
+    return this.runWrite((tx) => {
       const replayed = this.checkIdempotency<MergeProposalRecord>(
         tx,
         input.workspaceId,
@@ -2061,6 +2206,18 @@ export class VersionedWorkspaceService {
       });
 
       this.saveIdempotency(tx, input.workspaceId, input.idempotencyKey, requestDigest, proposal, createdAt);
+      const proposalEvent: MergeProposalCreatedEvent = {
+        ...this.nextEventBase('merge.proposal_created', input.workspaceId, createdAt),
+        proposalId,
+        sourceBranch: input.sourceBranch,
+        targetBranch: input.targetBranch,
+        baseCommitId,
+        sourceHead: proposal.sourceHead,
+        targetHead: proposal.targetHead,
+        state,
+        author: input.author,
+      };
+      this.pendingEvents.push(proposalEvent);
       return proposal;
     }, 'prepareMerge');
   }
@@ -2087,7 +2244,7 @@ export class VersionedWorkspaceService {
       throw new ProposalStaleError(proposal.id, staleReason);
     }
 
-    const outcome = this.store.runInWriteTransaction((tx) => {
+    const outcome = this.runWrite((tx) => {
       const replayed = this.checkIdempotency<ReviewMergeProposalResult>(
         tx,
         input.workspaceId,
@@ -2196,7 +2353,7 @@ export class VersionedWorkspaceService {
       author: input.author,
     }).hash;
 
-    const outcome = this.store.runInWriteTransaction((tx) => {
+    const outcome = this.runWrite((tx) => {
       const replayed = this.checkIdempotency<MergeProposalRecord>(
         tx,
         input.workspaceId,
@@ -2346,7 +2503,7 @@ export class VersionedWorkspaceService {
       throw new ProposalStaleError(proposal.id, staleReason);
     }
 
-    const outcome = this.store.runInWriteTransaction((tx) => {
+    const outcome = this.runWrite((tx) => {
       const replayedInner = this.checkIdempotency<ExecuteMergeResult>(
         tx,
         input.workspaceId,
@@ -2484,6 +2641,28 @@ export class VersionedWorkspaceService {
       };
       const result: ExecuteMergeResult = { commit, branch: updatedBranch, proposal: updatedProposal };
       this.saveIdempotency(tx, input.workspaceId, input.idempotencyKey, requestDigest, result, createdAt);
+      this.queueHeadUpdated(input.workspaceId, current.targetBranch, current.targetHead, commit);
+      const changedRecords = this.toSortedRecords(state.records).filter((record) => {
+        const before = targetState.records.get(record.identity.logicalId);
+        return before?.revisionId !== record.revisionId || before?.status !== record.status;
+      });
+      this.queueKnowledgeCommitted(input.workspaceId, current.targetBranch, commit, changedRecords);
+      this.queueDependencyChanged(
+        input.workspaceId,
+        current.targetBranch,
+        commit,
+        targetState.records,
+        state.records,
+      );
+      const mergedEvent: MergeCompletedEvent = {
+        ...this.nextEventBase('merge.completed', input.workspaceId, createdAt),
+        proposalId: current.id,
+        targetBranch: current.targetBranch,
+        sourceBranch: current.sourceBranch,
+        mergeCommitId: commit.id,
+        author: input.author,
+      };
+      this.pendingEvents.push(mergedEvent);
       return { stale: false as const, result };
     }, 'executeMerge') as { stale: false; result: ExecuteMergeResult } | { stale: true; reason: string };
 
@@ -2503,7 +2682,7 @@ export class VersionedWorkspaceService {
       author: input.author,
     }).hash;
 
-    return this.store.runInWriteTransaction((tx) => {
+    return this.runWrite((tx) => {
       const replayed = this.checkIdempotency<MergeProposalRecord>(
         tx,
         input.workspaceId,
@@ -2580,7 +2759,7 @@ export class VersionedWorkspaceService {
       author: input.author,
     }).hash;
 
-    return this.store.runInWriteTransaction((tx) => {
+    return this.runWrite((tx) => {
       const replayed = this.checkIdempotency<CompressionProposalRecord>(
         tx,
         input.workspaceId,
@@ -2613,10 +2792,34 @@ export class VersionedWorkspaceService {
       }
 
       const baseState = this.loadKnowledgeState(tx, baseCommit);
+      let proposalInput = input.proposal;
+      if (!proposalInput) {
+        if (!this.contextCompressor) {
+          throw new InvalidStateError(
+            'proposeCompression requires an explicit proposal or an injected contextCompressor',
+          );
+        }
+        proposalInput = this.contextCompressor.proposeCompression({
+          branchName: input.branch,
+          baseCommitId: baseCommit.id,
+          sourceStartEventId: input.anchor.sourceStartEventId,
+          sourceEndEventId: input.anchor.sourceEndEventId,
+          policyRevisionId: input.anchor.policyRevisionId,
+          records: this.toSortedRecords(baseState.records),
+        });
+        if (
+          typeof proposalInput.proposedSummary !== 'string' ||
+          typeof proposalInput.modelAndPromptHash !== 'string'
+        ) {
+          throw new InvalidStateError(
+            'ContextCompressor returned an invalid compression proposal',
+          );
+        }
+      }
       const validationIssues = validateCompressionFidelity({
         records: baseState.records,
-        preservedConstraintIds: input.proposal.preservedConstraintIds ?? [],
-        referencedRecordStatuses: input.proposal.referencedRecordStatuses ?? {},
+        preservedConstraintIds: proposalInput.preservedConstraintIds ?? [],
+        referencedRecordStatuses: proposalInput.referencedRecordStatuses ?? {},
       });
 
       const proposal: CompressionProposalRecord = {
@@ -2624,12 +2827,12 @@ export class VersionedWorkspaceService {
         workspaceId: input.workspaceId,
         branchName: input.branch,
         anchor: input.anchor,
-        proposedSummary: input.proposal.proposedSummary,
-        extractedRecordIds: input.proposal.extractedRecordIds ?? [],
-        preservedConstraintIds: input.proposal.preservedConstraintIds ?? [],
-        referencedRecordStatuses: input.proposal.referencedRecordStatuses ?? {},
-        omittedTopics: input.proposal.omittedTopics ?? [],
-        modelAndPromptHash: input.proposal.modelAndPromptHash,
+        proposedSummary: proposalInput.proposedSummary,
+        extractedRecordIds: proposalInput.extractedRecordIds ?? [],
+        preservedConstraintIds: proposalInput.preservedConstraintIds ?? [],
+        referencedRecordStatuses: proposalInput.referencedRecordStatuses ?? {},
+        omittedTopics: proposalInput.omittedTopics ?? [],
+        modelAndPromptHash: proposalInput.modelAndPromptHash,
         status: 'proposed',
         validationIssues,
         createdAt,
@@ -2702,7 +2905,7 @@ export class VersionedWorkspaceService {
       throw new CompressionStaleError(proposal.id, staleReason);
     }
 
-    const outcome = this.store.runInWriteTransaction((tx) => {
+    const outcome = this.runWrite((tx) => {
       const replayedInner = this.checkIdempotency<ApplyCompressionResult>(
         tx,
         input.workspaceId,
@@ -2839,6 +3042,7 @@ export class VersionedWorkspaceService {
         compressionRoot: manifestObj.hash,
       };
       this.saveIdempotency(tx, input.workspaceId, input.idempotencyKey, requestDigest, result, createdAt);
+      this.queueHeadUpdated(input.workspaceId, input.branch, headCommit.id, commit);
       return { stale: false as const, fidelity: false as const, result };
     }, 'applyCompression') as
       | { stale: false; fidelity: false; result: ApplyCompressionResult }
@@ -2865,7 +3069,7 @@ export class VersionedWorkspaceService {
       author: input.author,
     }).hash;
 
-    return this.store.runInWriteTransaction((tx) => {
+    return this.runWrite((tx) => {
       const replayed = this.checkIdempotency<CompressionProposalRecord>(
         tx,
         input.workspaceId,
@@ -2999,7 +3203,7 @@ export class VersionedWorkspaceService {
     }
 
     const createdAt = input.createdAt ?? this.clock.nowIso();
-    const result = this.store.runInWriteTransaction((tx) => {
+    const result = this.runWrite((tx) => {
       this.requireWorkspace(tx, input.workspaceId);
       const target = this.resolveContextTarget(tx, input.workspaceId, input.ref);
       if (input.expectedHead && target.commit.id !== input.expectedHead) {
@@ -3179,6 +3383,408 @@ export class VersionedWorkspaceService {
       });
     }
     return steps;
+  }
+
+  // ------------------------------------------------------------------
+  // Gate C public query / event / revert surface
+  // ------------------------------------------------------------------
+
+  getWorkspace(input: { workspaceId: string }): WorkspaceRef {
+    return this.requireWorkspace(this.store, input.workspaceId);
+  }
+
+  listBranches(input: { workspaceId: string }): BranchRef[] {
+    this.requireWorkspace(this.store, input.workspaceId);
+    return this.store.listRefs(input.workspaceId);
+  }
+
+  getCommit(input: { workspaceId: string; commitId: string }): WorkCommit {
+    this.requireWorkspace(this.store, input.workspaceId);
+    return this.loadVerifiedCommit(this.store, input.workspaceId, input.commitId);
+  }
+
+  listAuditEvents(input: { workspaceId: string } & ListAuditEventsFilter): AuditEvent[] {
+    this.requireWorkspace(this.store, input.workspaceId);
+    return this.store.listAuditEvents(input.workspaceId).filter((event) => {
+      if (input.commitId !== undefined && event.commitId !== input.commitId) return false;
+      if (input.branchName !== undefined && event.branchName !== input.branchName) return false;
+      if (input.type !== undefined && event.type !== input.type) return false;
+      return true;
+    });
+  }
+
+  subscribe(listener: WorkspaceEventListener): () => void {
+    if (typeof listener !== 'function') throw new InvalidStateError('subscribe requires a listener function');
+    this.listeners.add(listener);
+    let active = true;
+    return () => {
+      if (!active) return;
+      active = false;
+      this.listeners.delete(listener);
+    };
+  }
+
+  /**
+   * Core-side bridge for an optional KnowledgeExtractor. Extractor output is
+   * untrusted: every candidate is schema-checked, forced to `proposed`, and
+   * downgraded to advisory unless it carries user_direct provenance.
+   */
+  extractKnowledgeProposals(input: {
+    workspaceId: string;
+    commitId: string;
+    messages: readonly HydratedMessage[];
+    existingRecords?: readonly KnowledgeRecord[];
+  }): KnowledgeRevisionInput[] {
+    if (!this.knowledgeExtractor) return [];
+    this.requireWorkspace(this.store, input.workspaceId);
+    const commit = this.loadVerifiedCommit(this.store, input.workspaceId, input.commitId);
+    const existing =
+      input.existingRecords ?? [...this.loadKnowledgeState(this.store, commit).records.values()];
+    const candidates = extractKnowledgeProposals(this.knowledgeExtractor, {
+      workspaceId: input.workspaceId,
+      commitId: input.commitId,
+      messages: input.messages,
+      existingRecords: existing,
+    });
+    return candidates;
+  }
+
+  revertCommit(input: RevertCommitInput): RevertCommitResult {
+    const createdAt = input.createdAt ?? this.clock.nowIso();
+    const reason = input.reason ?? `revert_to:${input.targetCommitId}`;
+    const requestDigest = hashCanonicalObject('idempotency_request', 1, {
+      op: 'revertCommit',
+      workspaceId: input.workspaceId,
+      branch: input.branch,
+      targetCommitId: input.targetCommitId,
+      expectedHead: input.expectedHead,
+      author: input.author,
+      reason,
+    }).hash;
+
+    return this.runWrite((tx) => {
+      const replayed = this.checkIdempotency<RevertCommitResult>(
+        tx,
+        input.workspaceId,
+        input.idempotencyKey,
+        requestDigest,
+      );
+      if (replayed) return replayed;
+
+      this.requireWorkspace(tx, input.workspaceId);
+      const branch = tx.getRef(input.workspaceId, input.branch);
+      if (!branch) throw new NotFoundError('Branch', input.branch);
+      if (branch.headCommitId !== input.expectedHead) {
+        throw new CasConflictError(input.branch, input.expectedHead, branch.headCommitId);
+      }
+
+      const headCommit = this.loadVerifiedCommit(tx, input.workspaceId, input.expectedHead);
+      const target = this.loadVerifiedCommit(tx, input.workspaceId, input.targetCommitId);
+      const primaryParentId = target.parents[0];
+      if (!primaryParentId) {
+        throw new InvalidStateError(`Cannot revert root commit ${target.id}: it has no parent`);
+      }
+      if (!isAncestorOrSelf(target.id, headCommit.id, this.createDagReader(tx))) {
+        throw new InvalidStateError(
+          `Target commit ${target.id} is not an ancestor of branch "${input.branch}" head ${headCommit.id}`,
+        );
+      }
+      const primaryParent = this.loadVerifiedCommit(tx, input.workspaceId, primaryParentId);
+
+      const headState = this.loadKnowledgeState(tx, headCommit);
+      const targetState = this.loadKnowledgeState(tx, target);
+      const primaryState = this.loadKnowledgeState(tx, primaryParent);
+
+      const candidateIds = new Set<string>([
+        ...targetState.records.keys(),
+        ...primaryState.records.keys(),
+      ]);
+      const changedLogicalIds: string[] = [];
+      const intended = new Map(headState.records);
+      for (const logicalId of [...candidateIds].sort()) {
+        const targetRecord = targetState.records.get(logicalId);
+        const primaryRecord = primaryState.records.get(logicalId);
+        if ((targetRecord?.revisionId ?? null) === (primaryRecord?.revisionId ?? null)) continue;
+
+        const currentRecord = headState.records.get(logicalId);
+        if ((currentRecord?.revisionId ?? null) !== (targetRecord?.revisionId ?? null)) {
+          throw new InvalidStateError(
+            `Cannot revert "${logicalId}": current head revision ` +
+              `${currentRecord?.revisionId ?? '<absent>'} is not the target revision ` +
+              `${targetRecord?.revisionId ?? '<absent>'}`,
+          );
+        }
+        changedLogicalIds.push(logicalId);
+        // Revert the change introduced by the target commit: restore its primary
+        // parent revision, or remove records the target newly introduced.
+        if (primaryRecord) intended.set(logicalId, primaryRecord);
+        else intended.delete(logicalId);
+      }
+
+      if (branch.protected && changedLogicalIds.length > 0) {
+        const touchesProtectedKind = changedLogicalIds.some((logicalId) => {
+          const records = [
+            targetState.records.get(logicalId),
+            primaryState.records.get(logicalId),
+          ].filter((record): record is KnowledgeRecord => Boolean(record));
+          return records.some(
+            (record) => record.kind === 'decision' || record.kind === 'constraint',
+          );
+        });
+        if (touchesProtectedKind && input.author.kind !== 'human') {
+          throw new AuthorizationError(
+            'Reverting decisions or constraints on a protected branch requires a human author',
+          );
+        }
+      }
+
+      const persisted = this.persistKnowledgeState(tx, intended, createdAt);
+      for (const record of persisted.records.values()) {
+        if (
+          (record.status === 'accepted' || record.instructionAuthority === 'governed_rule') &&
+          hasUntrustedSource(record)
+        ) {
+          throw new TrustViolationError(
+            record.identity.logicalId,
+            'revert would restore an accepted/governed record from an untrusted source',
+          );
+        }
+      }
+
+      const commitBody: WorkCommitBody = {
+        schemaVersion: CURRENT_SCHEMA_VERSION,
+        kind: 'knowledge_integration',
+        parents: [headCommit.id],
+        workspaceId: input.workspaceId,
+        author: input.author,
+        createdAt,
+        reason,
+        activeSessionId: headCommit.activeSessionId,
+        activeConversationHead: headCommit.activeConversationHead,
+        archivedSessionHeads: headCommit.archivedSessionHeads,
+        knowledgeRoot: persisted.root,
+        contextPolicyRoot: headCommit.contextPolicyRoot,
+        compressionRoot: headCommit.compressionRoot,
+        evidenceRoot: headCommit.evidenceRoot,
+        auditEventIds: [],
+      };
+      const commitObj = makeStoredObject('work_commit', CURRENT_SCHEMA_VERSION, commitBody);
+      const commit: WorkCommit = { id: commitObj.hash, ...commitBody };
+      tx.putObjectIfAbsent(commitObj);
+      tx.insertCommit(commit, commitObj.hash);
+
+      if (
+        !tx.casUpdateRef(
+          input.workspaceId,
+          input.branch,
+          input.expectedHead,
+          commit.id,
+          createdAt,
+        )
+      ) {
+        const latest = tx.getRef(input.workspaceId, input.branch);
+        throw new CasConflictError(
+          input.branch,
+          input.expectedHead,
+          latest?.headCommitId ?? '<missing>',
+        );
+      }
+
+      this.recordAudit(tx, {
+        schemaVersion: CURRENT_SCHEMA_VERSION,
+        workspaceId: input.workspaceId,
+        branchName: input.branch,
+        commitId: commit.id,
+        executionId: null,
+        type: 'commit_reverted',
+        actor: input.author,
+        details: {
+          targetCommitId: target.id,
+          primaryParentCommitId: primaryParent.id,
+          previousHead: headCommit.id,
+          changedLogicalIds,
+        },
+        createdAt,
+      });
+
+      const updatedBranch: BranchRef = {
+        ...branch,
+        headCommitId: commit.id,
+        version: branch.version + 1,
+        updatedAt: createdAt,
+      };
+      const records = this.toSortedRecords(persisted.records);
+      const result: RevertCommitResult = {
+        commit,
+        branch: updatedBranch,
+        knowledgeRoot: persisted.root,
+        records,
+        revertedToCommitId: target.id,
+        primaryParentCommitId: primaryParent.id,
+        changedLogicalIds,
+      };
+      this.saveIdempotency(
+        tx,
+        input.workspaceId,
+        input.idempotencyKey,
+        requestDigest,
+        result,
+        createdAt,
+      );
+
+      this.queueHeadUpdated(input.workspaceId, input.branch, headCommit.id, commit);
+      this.queueKnowledgeCommitted(
+        input.workspaceId,
+        input.branch,
+        commit,
+        records.filter((record) => changedLogicalIds.includes(record.identity.logicalId)),
+      );
+      this.queueDependencyChanged(
+        input.workspaceId,
+        input.branch,
+        commit,
+        headState.records,
+        persisted.records,
+        changedLogicalIds,
+      );
+      return result;
+    }, 'revertCommit');
+  }
+
+  private runWrite<T>(fn: (tx: StorageTx) => T, txLabel = 'workspaceCommand'): T {
+    const outer = this.writeDepth === 0;
+    this.writeDepth += 1;
+    try {
+      const result = this.store.runInWriteTransaction(fn, txLabel);
+      this.writeDepth -= 1;
+      if (outer) {
+        const events = this.pendingEvents;
+        this.pendingEvents = [];
+        this.dispatchEvents(events);
+      }
+      return result;
+    } catch (error) {
+      this.writeDepth -= 1;
+      if (outer) this.pendingEvents = [];
+      throw error;
+    }
+  }
+
+  private dispatchEvents(events: readonly WorkspaceEvent[]): void {
+    if (events.length === 0) return;
+    for (const queued of events) {
+      this.eventSequence += 1;
+      const event: WorkspaceEvent = { ...queued, sequence: this.eventSequence };
+      if (this.listeners.size === 0) continue;
+      for (const listener of [...this.listeners]) {
+        try {
+          listener(event);
+        } catch (error) {
+          try {
+            this.onSubscriberError?.(error, event);
+          } catch {
+            // Subscriber error handling must never affect the command result.
+          }
+        }
+      }
+    }
+  }
+
+  private nextEventBase<T extends WorkspaceEvent['type']>(
+    type: T,
+    workspaceId: string,
+    occurredAt: string,
+  ): { id: string; sequence: number; type: T; workspaceId: string; occurredAt: string } {
+    return {
+      id: this.ids.nextId('evt'),
+      sequence: 0,
+      type,
+      workspaceId,
+      occurredAt,
+    };
+  }
+
+  private queueHeadUpdated(
+    workspaceId: string,
+    branchName: string,
+    previousHeadCommitId: string | null,
+    commit: WorkCommit,
+  ): void {
+    const event: BranchHeadUpdatedEvent = {
+      ...this.nextEventBase('branch.head_updated', workspaceId, commit.createdAt),
+      branchName,
+      previousHeadCommitId,
+      headCommitId: commit.id,
+      commitId: commit.id,
+      commitKind: commit.kind,
+      author: commit.author,
+    };
+    this.pendingEvents.push(event);
+  }
+
+  private queueKnowledgeCommitted(
+    workspaceId: string,
+    branchName: string,
+    commit: WorkCommit,
+    records: readonly KnowledgeRecord[],
+  ): void {
+    if (records.length === 0) return;
+    const sorted = [...records].sort((a, b) =>
+      a.identity.logicalId < b.identity.logicalId
+        ? -1
+        : a.identity.logicalId > b.identity.logicalId
+          ? 1
+          : 0,
+    );
+    const event: KnowledgeRevisionCommittedEvent = {
+      ...this.nextEventBase('knowledge.revision_committed', workspaceId, commit.createdAt),
+      branchName,
+      commitId: commit.id,
+      logicalIds: sorted.map((r) => r.identity.logicalId),
+      revisions: sorted.map((r) => ({
+        logicalId: r.identity.logicalId,
+        revisionId: r.revisionId,
+        status: r.status,
+      })),
+      author: commit.author,
+    };
+    this.pendingEvents.push(event);
+  }
+
+  private queueDependencyChanged(
+    workspaceId: string,
+    branchName: string,
+    commit: WorkCommit,
+    before: ReadonlyMap<string, KnowledgeRecord>,
+    after: ReadonlyMap<string, KnowledgeRecord>,
+    logicalIds?: readonly string[],
+  ): void {
+    const ids = new Set<string>([...before.keys(), ...after.keys()]);
+    if (logicalIds) for (const id of logicalIds) ids.add(id);
+    const changes: DependencyStatusChange[] = [];
+    for (const logicalId of [...ids].sort()) {
+      const beforeRecord = before.get(logicalId);
+      const afterRecord = after.get(logicalId);
+      const prev = beforeRecord?.status ?? null;
+      const next = afterRecord?.status ?? null;
+      if (prev === next) continue;
+      if (prev !== 'needs_review' && next !== 'needs_review') continue;
+      const reason = afterRecord?.statusReason;
+      changes.push({
+        logicalId,
+        previousStatus: prev,
+        status: next,
+        ...(reason ? { reason } : {}),
+      });
+    }
+    if (changes.length === 0) return;
+    const event: DependencyInvalidationChangedEvent = {
+      ...this.nextEventBase('dependency.invalidation_changed', workspaceId, commit.createdAt),
+      branchName,
+      commitId: commit.id,
+      changes,
+    };
+    this.pendingEvents.push(event);
   }
 
   private requireWorkspace(read: StorageReadOps, workspaceId: string): WorkspaceRef {
@@ -4542,7 +5148,7 @@ export class VersionedWorkspaceService {
     reason: string,
     at: string,
   ): void {
-    this.store.runInWriteTransaction((tx) => {
+    this.runWrite((tx) => {
       const current = tx.getMergeProposal(proposal.id);
       if (!current || current.state === 'merged' || current.state === 'closed') return;
       tx.updateMergeProposal(current.id, { state: 'stale', updatedAt: at });
@@ -4753,7 +5359,7 @@ export class VersionedWorkspaceService {
     reason: string,
     at: string,
   ): void {
-    this.store.runInWriteTransaction((tx) => {
+    this.runWrite((tx) => {
       const current = tx.getCompressionProposal(proposal.id);
       if (!current || current.status === 'accepted') return;
       tx.updateCompressionProposal(current.id, { status, updatedAt: at });
