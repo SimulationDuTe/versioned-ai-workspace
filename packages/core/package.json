@@ -1,7 +1,18 @@
 {
   "name": "@vaw/core",
-  "version": "0.1.0",
-  "private": true,
+  "version": "1.0.0",
+  "description": "Embeddable versioned AI context library: WorkCommit DAG, knowledge governance, context compiler and immutable receipts with zero runtime dependencies.",
+  "license": "MIT",
+  "keywords": [
+    "ai",
+    "context",
+    "versioning",
+    "workcommit",
+    "knowledge",
+    "library",
+    "llm",
+    "agent"
+  ],
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -10,6 +21,18 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=24.0.0 <25.0.0"
+  },
+  "publishConfig": {
+    "access": "public"
   },
   "scripts": {
     "build": "tsc -b"

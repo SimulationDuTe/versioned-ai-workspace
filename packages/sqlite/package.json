@@ -1,7 +1,17 @@
 {
   "name": "@vaw/sqlite",
-  "version": "0.1.0",
-  "private": true,
+  "version": "1.0.0",
+  "description": "SQLite persistence for @vaw/core using Node 24 node:sqlite, WAL, FULL synchronous durability and immutable audit storage.",
+  "license": "MIT",
+  "keywords": [
+    "ai",
+    "context",
+    "sqlite",
+    "persistence",
+    "wal",
+    "versioning",
+    "library"
+  ],
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -11,8 +21,20 @@
       "import": "./dist/index.js"
     }
   },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=24.0.0 <25.0.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "dependencies": {
-    "@vaw/core": "*"
+    "@vaw/core": "^1.0.0"
   },
   "scripts": {
     "build": "tsc -b"
